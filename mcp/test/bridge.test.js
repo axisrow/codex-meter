@@ -38,6 +38,7 @@ function bridge(sendMessage = async () => ({ ok: true })) {
       onChanged: { addListener: fn => { listeners.change = fn; } },
     },
     tabs: { query: async () => [] },
+    i18n: { getUILanguage: () => "en-US" },
   };
   const window = {};
   for (const path of ["shared/config.js", "domain/usage-domain.js", "infrastructure/mcp-report.js"]) {
@@ -55,6 +56,7 @@ function popup(window, chrome) {
   const elements = new Map();
   const document = {
     documentElement: { lang: "", style: { setProperty() {} } },
+    body: {},
     querySelector: selector => {
       if (!elements.has(selector)) elements.set(selector, {
         checked: false, disabled: true, dataset: {}, title: "", tabIndex: 0, innerHTML: "", textContent: "",
@@ -69,7 +71,10 @@ function popup(window, chrome) {
     querySelectorAll: () => [],
   };
   window.CodexMeterReportRepository = { load: async () => ({ latest: null, snapshots: [] }) };
-  runInNewContext(extension("popup.js"), { window, chrome, document, navigator: { language: "en-US" } });
+  // popup.html loads the shared dictionary before the page script.
+  for (const path of ["shared/i18n.js", "popup.js"]) {
+    runInNewContext(extension(path), { window, chrome, document, navigator: { language: "en-US" } });
+  }
   return elements;
 }
 
