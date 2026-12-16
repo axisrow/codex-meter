@@ -12,7 +12,7 @@ function open() {
   db.exec(
     "CREATE TABLE IF NOT EXISTS samples (scope TEXT, at INTEGER, until INTEGER, remaining REAL, PRIMARY KEY(scope, at));" +
     "CREATE TABLE IF NOT EXISTS browser (scope TEXT PRIMARY KEY, at INTEGER, report TEXT);" +
-    "CREATE TABLE IF NOT EXISTS priority (session TEXT PRIMARY KEY, turn TEXT, scope TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS session_priority (session TEXT PRIMARY KEY, scope TEXT NOT NULL)"
   );
   return db;
 }
@@ -54,23 +54,21 @@ function history(db, scope, at) {
 }
 
 // This writer is used only by the local lifecycle hooks, never by an MCP request.
-export function setPriority({ session_id, turn_id }, scope = null) {
-  if (!session_id) return;
+export function setPriority(sessionId, scope) {
+  if (!sessionId) return;
   const db = open();
   try {
-    if (!turn_id) {
-      db.prepare("DELETE FROM priority WHERE session=?").run(session_id);
-    } else if (scope) {
-      db.prepare("INSERT OR REPLACE INTO priority VALUES (?, ?, ?)").run(session_id, turn_id, scope);
+    if (scope) {
+      db.prepare("INSERT OR REPLACE INTO session_priority VALUES (?, ?)").run(sessionId, scope);
     } else {
-      db.prepare("DELETE FROM priority WHERE session=? AND turn=?").run(session_id, turn_id);
+      db.prepare("DELETE FROM session_priority WHERE session=?").run(sessionId);
     }
   } finally {
     db.close();
   }
 }
 
-export function measure({ scope, usage }, tool, task) {
+export function measure({ scope, usage }, tool, session) {
   const db = open();
   const at = Date.parse(usage.observedAt);
   const weekly = usage.windows.find(w => w.minutes === 10080);
@@ -88,9 +86,9 @@ export function measure({ scope, usage }, tool, task) {
       const rows = weekly ? db.prepare(
         "SELECT at, until, remaining FROM samples WHERE scope=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
       ).all(scope, at, until) : [];
-      const priority = Boolean(task?.session_id && task.turn_id && db.prepare(
-        "SELECT 1 FROM priority WHERE session=? AND turn=? AND scope=?"
-      ).get(task.session_id, task.turn_id, scope));
+      const priority = Boolean(session?.session_id && db.prepare(
+        "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
+      ).get(session.session_id, scope));
       result = budget(usage, rows);
       const now = Date.now();
       const fresh = at <= now && now - at < 90_000 && now < Date.parse(result.budgetUntil) &&

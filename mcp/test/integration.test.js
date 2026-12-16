@@ -48,7 +48,7 @@ async function connect(t, env) {
 async function hook(env, kind, event = {}) {
   const { hooks } = JSON.parse(readFileSync(join(root, "hooks/hooks.json")));
   const group = kind === "agent" ? hooks.PreToolUse[0] : kind === "context" ? hooks.PreToolUse[1]
-    : hooks[kind === "prompt" ? "UserPromptSubmit" : kind][0];
+    : hooks.UserPromptSubmit[0];
   if (kind === "agent") {
     assert.match("spawn_agent", new RegExp(group.matcher));
     assert.doesNotMatch("mcp__codex-meter__get_budget", new RegExp(group.matcher));
@@ -57,7 +57,9 @@ async function hook(env, kind, event = {}) {
   child.stdin.end(JSON.stringify({ prompt: "Do not store me", ...event }));
   let output = "";
   for await (const chunk of child.stdout) output += chunk;
-  return output && JSON.parse(output).hookSpecificOutput;
+  if (!output) return "";
+  const result = JSON.parse(output);
+  return result.hookSpecificOutput ?? result;
 }
 
 function publish(env, message) {
@@ -142,18 +144,22 @@ test("delegation resumes only after the backend grants permission again", async 
   assert.equal(await hook({ ...env, ALLOWED: "true" }, "agent"), "");
 });
 
-test("only an explicit user marker grants one account and turn a daily exception", async t => {
+test("priority is an explicit per-session switch that survives ordinary turns", async t => {
   const env = fixture(t);
-  const a = { session_id: "A", turn_id: "one" };
-  const b = { session_id: "B", turn_id: "one" };
-  const request = { ...a, hook_event_name: "UserPromptSubmit", prompt: "[приоритет] finish" };
+  const a = { session_id: "A" };
+  const b = { session_id: "B" };
+  const request = { ...a, hook_event_name: "UserPromptSubmit", prompt: "приоритет вкл" };
   const first = await connect(t, env);
   await first.callTool({ name: "get_budget" });
   const spent = { ...env, USED: "75" };
   const client = await connect(t, spent);
   const check = async args => (await client.callTool({ name: "get_budget", arguments: args })).structuredContent;
   assert.equal((await check(a)).canProceed, false);
-  assert.match((await hook(spent, "prompt", request)).additionalContext, /daily overrun/);
+  await hook(spent, "prompt", { ...request, agent_id: "subagent" });
+  assert.equal((await check(a)).priority, false);
+  assert.deepEqual(await hook(spent, "prompt", request), { decision: "block", reason: "Приоритет сессии включён." });
+  const next = await hook(spent, "prompt", { ...request, turn_id: "two", prompt: "продолжай" });
+  assert.match(next.additionalContext, /daily overrun/);
   const { updatedInput } = await hook(spent, "context", { ...a, tool_input: b });
   assert.deepEqual(updatedInput, a);
   const active = await check(updatedInput);
@@ -163,7 +169,7 @@ test("only an explicit user marker grants one account and turn a daily exception
   assert.equal(active.reason, "daily_budget");
   assert.equal(active.remainingPoints, 0);
   assert.equal((await check(b)).canProceed, false);
-  assert.equal((await check({ ...a, turn_id: "two" })).canProceed, false);
+
   assert.equal((await check({})).canProceed, false);
   assert.equal((await client.callTool({ name: "get_budget", arguments: { ...b, priority: true } })).isError, true);
   assert.equal(await hook(spent, "agent", a), "");
@@ -173,14 +179,11 @@ test("only an explicit user marker grants one account and turn a daily exception
   }
   const other = await connect(t, { ...spent, ACCOUNT: "other" });
   assert.equal((await other.callTool({ name: "get_budget", arguments: a })).structuredContent.priority, false);
-  await hook(spent, "prompt", { ...request, turn_id: "two", prompt: "[обычный режим]" });
+  await hook(spent, "prompt", { ...request, prompt: "объясни приоритет выкл" });
+  assert.equal((await check(a)).priority, true);
+  const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "ПРИОРИТЕТ ВЫКЛ" });
+  assert.equal(off.reason, "Приоритет сессии выключен.");
   assert.equal((await check(a)).canProceed, false);
-  for (const event of ["Stop", "Interrupt"]) {
-    await hook(spent, "prompt", request);
-    assert.equal((await check(a)).priority, true);
-    await hook(spent, event, a);
-    assert.equal((await check(a)).canProceed, false);
-  }
-  await hook(spent, "prompt", { ...request, prompt: "explain [приоритет]" });
+  await hook(spent, "prompt", { ...request, prompt: "[приоритет] finish" });
   assert.equal((await check(a)).priority, false);
 });

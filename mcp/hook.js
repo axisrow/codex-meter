@@ -9,31 +9,39 @@ try {
 } catch {
   input = {};
 }
-const { session_id, turn_id } = input ?? {};
-const task = typeof session_id === "string" && session_id && typeof turn_id === "string" && turn_id
-  ? { session_id, turn_id } : null;
+const session = typeof input?.session_id === "string" && input.session_id.trim()
+  ? { session_id: input.session_id } : null;
 
-if (mode === "end") {
-  if (task) setPriority(task);
-  process.exit(0);
-}
 if (mode === "context") {
-  // Replace model-supplied arguments with the actual calling turn.
+  // Replace model-supplied arguments with the calling session.
   console.log(JSON.stringify({ hookSpecificOutput: {
-    hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: task ?? {},
+    hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: session ?? {},
   } }));
   process.exit(0);
 }
 
-const requested = mode === "prompt" && input?.hook_event_name === "UserPromptSubmit" &&
-  !input.agent_id && typeof input.prompt === "string" && /^\s*\[приоритет\](?:\s|$)/iu.test(input.prompt);
+const command = mode === "prompt" && input?.hook_event_name === "UserPromptSubmit" &&
+  !input.agent_id && typeof input.prompt === "string" && /^приоритет\s+(вкл|выкл)$/iu.exec(input.prompt.trim());
 input = undefined;
+if (command) {
+  // Handle control messages locally without spending a model turn.
+  let reason = "Не удалось изменить приоритет этой сессии.";
+  if (session) {
+    try {
+      const enable = command[1].toLowerCase() === "вкл";
+      setPriority(session.session_id, enable ? (await readUsage()).scope : null);
+      reason = enable ? "Приоритет сессии включён." : "Приоритет сессии выключен.";
+    } catch {
+      reason = "Не удалось изменить приоритет. Проверьте подключение к Codex и локальное хранилище.";
+    }
+  }
+  console.log(JSON.stringify({ decision: "block", reason }));
+  process.exit(0);
+}
+
 let budget;
 try {
-  if (mode === "prompt" && task) setPriority({ session_id });
-  const sample = await readUsage();
-  if (requested && task) setPriority(task, sample.scope);
-  budget = measure(sample, "get_budget", task);
+  budget = measure(await readUsage(), "get_budget", session);
 } catch {
   budget = { state: "unknown", canProceed: false, reason: "Live Codex quota unavailable" };
 }
@@ -53,8 +61,8 @@ if (mode === "agent") {
     advice = "Pause expensive work and delegation. Brief answers and quota checks are OK. Tell the user why.";
   } else if (budget.priority) {
     advice = budget.overBudget
-      ? "Warn the user about the daily overrun. Priority permits this turn only. Usage still counts."
-      : "Priority applies to this turn only. Usage still counts.";
+      ? "Warn the user about the daily overrun. Session priority is enabled. Usage still counts."
+      : "Session priority is enabled. Usage still counts.";
   } else if (budget.state === "caution") {
     advice = "Pace exceeds the sustainable rate. Prioritize essential work, limit context and parallelism.";
   }

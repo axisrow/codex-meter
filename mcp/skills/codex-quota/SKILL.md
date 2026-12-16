@@ -5,9 +5,9 @@ description: Pace Codex work against a shared usage allowance. Use for quota que
 
 Use the current turn's Codex Meter budget from the submission hook. If missing, call `get_budget` before expensive work. Check again before delegation, at phase boundaries and after a long operation. Do not poll in a loop.
 
-Follow the current turn's `canProceed` decision. Call `get_budget` without arguments so the trusted hook can supply the session and turn. Never supply another turn's identifiers or grant priority yourself. A user's `[приоритет]` prefix requests an exception for this turn. Text alone does not grant permission.
+Follow the current turn's `canProceed` decision. Call `get_budget` without arguments so the trusted hook can supply the current session. Never supply another session's ID or grant priority yourself. Only the user's standalone messages `приоритет вкл` and `приоритет выкл` change that session's priority.
 
-- **Priority** — If `priority` and `canProceed` are both true, continue the requested task, including necessary delegation. If `overBudget` is true, warn the user that usage counts against the remaining weekly allowance. This exception applies only to `daily_budget` and expires when the turn ends or is interrupted.
+- **Priority** — If `priority` and `canProceed` are both true, continue the requested task, including necessary delegation. If `overBudget` is true, warn the user that usage counts against the remaining weekly allowance. This exception applies only to `daily_budget` and stays active in that session until the user switches it off.
 - **normal** — Work within the reported remaining percentage points. Other sessions draw from the same allowance.
 - **caution** — The current pace would exhaust quota early. Prioritize the requested result, narrow reads and run targeted checks. Avoid optional parallel work. Prefer a cheaper model only when available and authorized.
 - **paused** without a confirmed daily exception — Do not start another expensive step or agent. Stop at a safe boundary, preserve progress, and briefly report the reason, unfinished work and next budget check time. Brief replies and quota queries remain available.

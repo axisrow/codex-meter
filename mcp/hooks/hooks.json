@@ -7,12 +7,6 @@
         ]
       }
     ],
-    "Stop": [
-      { "hooks": [{ "type": "command", "command": "node \"$PLUGIN_ROOT/hook.js\" end", "timeout": 3 }] }
-    ],
-    "Interrupt": [
-      { "hooks": [{ "type": "command", "command": "node \"$PLUGIN_ROOT/hook.js\" end", "timeout": 3 }] }
-    ],
     "PreToolUse": [
       {
         "matcher": "^(Agent|spawn_agent|followup_task|resume_agent)$",

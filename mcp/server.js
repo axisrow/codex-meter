@@ -8,7 +8,7 @@ const server = new McpServer({ name: "codex-meter", version: "0.1.0" });
 const tools = {
   get_usage: "Read live Codex quota windows, remaining percentages and scheduled UTC reset times.",
   get_usage_history: "Observed changes in weekly quota per UTC day and window over 45 days. Optional Chrome daily and per-model totals have their own snapshot time.",
-  get_budget: "Check the shared 24-hour allowance, spend and pace in percentage points before expensive work. A null forecast means no early exhaustion predicted or insufficient data. Use canProceed for this task. Leave session_id and turn_id to the Codex hook.",
+  get_budget: "Check the shared 24-hour allowance, spend and pace in percentage points before expensive work. A null forecast means no early exhaustion predicted or insufficient data. Use canProceed for the current session. Leave session_id to the Codex hook.",
 };
 
 let pending;
@@ -17,7 +17,6 @@ for (const [name, description] of Object.entries(tools)) {
     description,
     inputSchema: name === "get_budget" ? z.strictObject({
       session_id: z.string().min(1).optional(),
-      turn_id: z.string().min(1).optional(),
     }) : undefined,
     annotations: { readOnlyHint: true, destructiveHint: false },
   }, async args => {

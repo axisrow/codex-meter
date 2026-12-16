@@ -35,15 +35,18 @@ Daily spend covers the interval between the first and last observation that day.
 
 `UserPromptSubmit` adds guidance without blocking questions. `PreToolUse` denies new agent launches and follow-ups when `canProceed` is false. Active work can still consume quota. Hooks cannot interrupt every model request, reserve spending for concurrent agents or enforce a service-wide cap. They require a client with trusted hooks.
 
-## Priority for a single task
+## Session priority
 
-Start your request with `[приоритет]` followed by a space or newline and the task. For example, `[приоритет] Заверши проверку отчёта`. The user prompt hook recognizes the marker only at the beginning. An ordinary new request, including `[обычный режим]`, clears the previous exception. Stop and Interrupt remove the matching grant. Request priority again for a new turn, including a follow-up in the same chat.
+Send one standalone message in the chat you want to change.
 
-The exception applies to one account, session and turn. Only a confirmed live account allowance can permit work beyond the local daily budget. The original state, reason, remaining balance and recorded spend stay intact. The skill warns about the overrun. Other sessions continue to observe the shared budget.
+| Message | Effect |
+| --- | --- |
+| `приоритет вкл` | Enable priority for this account and session until switched off |
+| `приоритет выкл` | Disable priority for this session, even when offline |
 
-`get_budget` reports `priority`, `overBudget` and `canProceed`. Call it without arguments. The Codex tool hook binds the lookup to the actual session and turn. An unscoped call gets the ordinary budget. No MCP tool can grant priority. Delegation is checked independently using the event's own IDs. Missing permission, unavailable readings, expired limits and account blocks still prevent delegation.
+The trusted prompt hook handles the command locally and shows the result without sending it to the model. Ordinary messages, quoted examples, completed turns and interruptions leave the toggle unchanged. Resuming the same chat preserves it. New sessions start with priority off. Old per-turn exceptions are ignored.
 
-The registration hook inspects the prefix locally. It stores only the session ID, turn ID and hashed account scope in SQLite. Enable the updated hooks in a trusted Codex project before relying on them.
+`get_budget` reports `priority`, `overBudget` and `canProceed`. Call it without arguments. The tool hook supplies the current session ID. MCP cannot change priority. Only the session ID and hashed account scope are stored for the toggle. Priority permits exceeding just the local daily budget. The shared counter still records all spending. Missing permission, stale data and exhausted account limits still block heavy work and delegation.
 
 ## Optional Chrome history
 
