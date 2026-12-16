@@ -14,7 +14,7 @@ codex plugin add codex-meter@codex-meter-local
 
 Open a new Codex session. Review and trust the two commands in `/hooks` before relying on them. Check `/mcp` for `codex-meter`, then ask “Use $codex-quota to check today's budget before starting work.” Some clients display the skill as `$codex-meter:codex-quota`. The plugin does not change your account or start a model request to check usage.
 
-For an MCP client without plugin support, run `node /absolute/path/to/mcp/server.js` over stdio. For the tools alone in Codex, run `codex mcp add codex-meter -- node "$PWD/mcp/server.js"` after installing the dependencies. Use one installation method to avoid duplicate registrations. Standalone MCP clients need their own policy for acting on the budget.
+For an MCP client without plugin support, run `node /absolute/path/to/mcp/server.js` over stdio. For the tools alone in Codex, run `codex mcp add codex-meter -- node "$PWD/mcp/server.js"` after installing the dependencies. Unlike `.mcp.json`, this entry does not forward the profile directory, and Codex passes no `CODEX_HOME` to a stdio server by default. With separate work and personal profiles the server would then read the default account. Add `env_vars = ["CODEX_HOME"]` to `[mcp_servers.codex-meter]` in that profile's `config.toml`, or register one fixed profile with `codex mcp add codex-meter --env CODEX_HOME=/path/to/profile -- node "$PWD/mcp/server.js"`. Use one installation method to avoid duplicate registrations. Standalone MCP clients need their own policy for acting on the budget.
 
 ## Tools and decisions
 
@@ -24,14 +24,14 @@ For an MCP client without plugin support, run `node /absolute/path/to/mcp/server
 | `get_usage_history` | Weekly balance and observed spend per UTC day and quota window for up to 45 days, plus the latest matching Chrome report if available |
 | `get_budget` | Shared daily allowance, consumption and remainder in percentage points, recent pace and estimated early exhaustion |
 
-The first reading anchors 24-hour periods. At the first check in each period, allocate the remaining weekly percentage in proportion to the time left in this period versus the time left in the week. With 40% left and four days to go, the allowance is 10 percentage points. At 32% remaining the same day, 2 points remain. The next period uses the actual remaining balance, including any unspent quota. All sessions on this machine using the same account and OS user share that measurement history.
+The first reading anchors 24-hour periods. At the first check in each period, allocate the remaining weekly percentage in proportion to the time left in this period versus the time left in the week. With 40% left and four days to go, the allowance is 10 percentage points. At 32% remaining the same day, 2 points remain. The next period uses the actual remaining balance, including any unspent quota. All sessions on this machine using the same account and OS user share that measurement history. A reading processed after a newer one keeps the lowest balance either observed, so it cannot reopen a spent allowance.
 
 Daily spend covers the interval between the first and last observation that day. A single observation or an increase in the remaining balance yields a null value. The forecast uses readings from the same weekly window over the last 24 hours, with at least one hour between readings. A missing pace means there is insufficient data. A missing exhaustion time with a known pace means the forecast does not predict early exhaustion. Reported percentages may be delayed or rounded. The scheduled reset is only a time boundary. Only a fresh reading can establish a new window.
 
 - `normal` keeps work within the measured allowance.
 - `caution` asks the agent to prioritize and cut optional parallel work.
 - `paused` applies when the daily allowance is spent, a real quota window is exhausted or Codex reports a block.
-- `unknown` applies when fresh weekly data cannot be verified. Check sign-in, connectivity and storage.
+- `unknown` applies when fresh weekly data cannot be verified or Codex has not confirmed usage permission. Check sign-in, connectivity and storage.
 
 `UserPromptSubmit` adds guidance without blocking questions. `PreToolUse` denies new agent launches and follow-ups for `paused` and `unknown`. Active work can still consume quota. Hooks cannot interrupt every model request, reserve spending for concurrent agents or enforce a service-wide cap. They require a client with trusted hooks.
 
