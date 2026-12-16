@@ -8,12 +8,12 @@ const hour = 3600_000;
 const day = 24 * hour;
 const until = start + 4 * day;
 
-function read(samples, extra = {}) {
+function read(samples, extra = {}, ordinaryUsageAllowed = true) {
   const rows = samples.map(([hours, remaining]) => ({ at: start + hours * hour, remaining, until }));
   const { at, remaining } = rows.at(-1);
   const primary = { usedPercent: 100 - remaining, windowDurationMins: 10080, resetsAt: until / 1000 };
   const { usage } = normalizeUsage("user", {
-    accountId: "workspace", rateLimits: { primary, ...extra },
+    accountId: "workspace", ordinaryUsageAllowed, rateLimits: { primary, ...extra },
   }, at);
   return budget(usage, rows);
 }
@@ -45,12 +45,25 @@ test("unused allowance carries forward at the exact 24h boundary, including the 
 test("0% and explicit account blocks pause, missing or expired data never grants a budget", () => {
   assert.equal(read([[0, 0]]).state, "paused");
   assert.equal(read([[0, 50]], { spendControlReached: true }).state, "paused");
+  assert.equal(read([[0, 50]], { rateLimitReachedType: "workspace_member_usage_limit_reached" }).state, "paused");
   const short = { windowDurationMins: 300, usedPercent: 100, resetsAt: (start + hour) / 1000 };
   assert.equal(read([[0, 50]], { secondary: short }).state, "paused");
   assert.equal(budget({ windows: [], observedAt: new Date(start).toISOString() }, []).state, "unknown");
   assert.throws(() => read([[96, 25]]), /expired/);
   assert.throws(() => read([[0, 25]], { secondary: { ...short, usedPercent: null } }), /Incomplete/);
   assert.throws(() => normalizeUsage(null, {}, start), /Unidentified/);
+});
+
+test("an unverified permission never resumes work; a local block still pauses", () => {
+  const unverified = read([[0, 40]], {}, null);
+  assert.equal(unverified.state, "unknown");
+  assert.equal(unverified.reason, "permission_unverified");
+  assert.equal(read([[0, 40], [12, 31]], {}, null).state, "unknown");
+  const spent = read([[0, 40], [13, 30]], {}, null);
+  assert.equal(spent.state, "paused");
+  assert.equal(spent.reason, "daily_budget");
+  assert.equal(read([[0, 40]], {}, false).state, "paused");
+  assert.equal(read([[0, 40]], {}, true).state, "normal");
 });
 
 test("use the Codex bucket regardless of slot order without exposing any identity", () => {

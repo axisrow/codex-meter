@@ -18,7 +18,7 @@ function fixture(t) {
   const executable = join(HOME, "codex");
   writeFileSync(executable, `#!/usr/bin/env node
 const { appendFileSync } = require("node:fs");
-const { HOME, USED, ACCOUNT, RESET } = process.env;
+const { HOME, USED, ALLOWED, ACCOUNT, RESET } = process.env;
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   appendFileSync(HOME + "/calls", method + "\\n");
@@ -27,14 +27,14 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "initialize") result = {};
   else if (method === "account/read" && params.refreshToken === false) result = { account: { type: "chatgpt" }, userId: "user" };
   else if (method === "account/rateLimits/read" && params.excludeResetCreditDetails === true) {
-    result = { accountId: ACCOUNT, rateLimits: { primary: {
+    result = { accountId: ACCOUNT, ordinaryUsageAllowed: ALLOWED === "" ? null : ALLOWED === "true", rateLimits: { primary: {
       usedPercent: Number(USED), windowDurationMins: 10080, resetsAt: Number(RESET)
     }}};
   } else process.exit(1);
   console.log(JSON.stringify({ id, result }));
 });
 `, { mode: 0o700 });
-  return { HOME, PATH: HOME + ":" + process.env.PATH, USED: "60", ACCOUNT: "workspace", RESET: String(reset) };
+  return { HOME, PATH: HOME + ":" + process.env.PATH, USED: "60", ALLOWED: "true", ACCOUNT: "workspace", RESET: String(reset) };
 }
 
 async function connect(t, env) {
@@ -130,4 +130,13 @@ test("expired data never authorizes delegation, even after a successful read", a
   assert.equal(result.structuredContent.state, "unknown");
   assert.equal((await hook(expired, "agent")).permissionDecision, "deny");
   assert.match((await hook(expired, "prompt")).additionalContext, /unknown/);
+});
+
+test("delegation resumes only after the backend grants permission again", async t => {
+  const env = fixture(t);
+  const decision = async ALLOWED => (await hook({ ...env, ALLOWED }, "agent")).permissionDecision;
+  assert.equal(await decision("false"), "deny");
+  assert.equal(await decision(""), "deny");
+  assert.match((await hook({ ...env, ALLOWED: "" }, "prompt")).additionalContext, /permission_unverified/);
+  assert.equal(await hook({ ...env, ALLOWED: "true" }, "agent"), "");
 });

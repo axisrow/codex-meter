@@ -28,10 +28,15 @@ export function budget(usage, observations) {
   const pace = elapsed >= 3_600_000 && delta >= 0 ? delta * DAY / elapsed : null;
   const depletion = pace > 0 ? now + weekly.remainingPercent * DAY / pace : null;
   const early = depletion !== null && depletion < reset;
+  // Null permission is unavailable, not a recovery. Only the backend may resume pacing.
+  const permitted = allowed === true;
+  const state = exhausted || left <= 0 ? "paused" : permitted ? (early ? "caution" : "normal") : "unknown";
+  const reason = exhausted ? "account_limit" : left <= 0 ? "daily_budget"
+    : permitted ? (early ? "ahead_of_pace" : null) : "permission_unverified";
   return {
     observedAt,
-    state: exhausted || left <= 0 ? "paused" : early ? "caution" : "normal",
-    reason: exhausted ? "account_limit" : left <= 0 ? "daily_budget" : early ? "ahead_of_pace" : null,
+    state,
+    reason,
     weeklyRemainingPercent: weekly.remainingPercent,
     resetsAt: weekly.resetsAt,
     budgetUntil: new Date(end).toISOString(),

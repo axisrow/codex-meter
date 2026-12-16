@@ -25,7 +25,7 @@ export function normalizeUsage(userId, response, now) {
     scope,
     usage: {
       observedAt: new Date(now).toISOString(),
-      allowed: limits.spendControlReached ? false : response.ordinaryUsageAllowed ?? null,
+      allowed: limits.spendControlReached || limits.rateLimitReachedType ? false : response.ordinaryUsageAllowed ?? null,
       windows,
     },
   };
