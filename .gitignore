@@ -14,3 +14,4 @@ store-assets/.tmp/
 
 # Local test dependencies
 tests/node_modules/
+mcp/node_modules/

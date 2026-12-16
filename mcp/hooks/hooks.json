@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"$PLUGIN_ROOT/hook.js\" prompt", "timeout": 15 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Agent|spawn_agent|followup_task|resume_agent)$",
+        "hooks": [
+          { "type": "command", "command": "node \"$PLUGIN_ROOT/hook.js\" agent", "timeout": 15 }
+        ]
+      }
+    ]
+  }
+}

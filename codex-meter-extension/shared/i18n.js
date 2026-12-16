@@ -124,6 +124,7 @@
       },
       subtitle: "In-page feature controls",
       settings: {
+        mcp: "Share daily and per-model totals with the local MCP server. Requires the native host.",
         pageButton: {
           title: "In-page button",
           hint: "Show the Codex Meter entry beside Usage history.",
@@ -139,6 +140,7 @@
         countValue: "{count} saved",
       },
       status: {
+        mcpFailed: "Check the local MCP host registration and extension ID.",
         loading: "Reading local state...",
         saved: "Settings synced.",
         noSnapshot: "No local snapshot yet.",
@@ -322,6 +324,7 @@
       },
       subtitle: "页面内功能管理",
       settings: {
+        mcp: "将每日和模型用量汇总发送到本机 MCP 服务。需先安装本机应用。",
         pageButton: {
           title: "页面内按钮",
           hint: "在用量历史记录旁显示 Codex Meter 入口。",
@@ -337,6 +340,7 @@
         countValue: "{count} 条",
       },
       status: {
+        mcpFailed: "无法连接本机 MCP 服务。请检查本机应用注册和扩展 ID。",
         loading: "读取本地状态...",
         saved: "设置已同步。",
         noSnapshot: "还没有本地快照。",
@@ -520,6 +524,7 @@
       },
       subtitle: "頁面功能管理",
       settings: {
+        mcp: "將每日與各模型的用量彙總傳送至本機 MCP 伺服器。需先安裝本機應用程式。",
         pageButton: {
           title: "頁面按鈕",
           hint: "在用量記錄旁顯示 Codex Meter 按鈕。",
@@ -535,6 +540,7 @@
         countValue: "已儲存 {count} 份",
       },
       status: {
+        mcpFailed: "無法連線至本機 MCP 服務。請檢查本機應用程式註冊與擴充功能 ID。",
         loading: "正在讀取本機資料…",
         saved: "已儲存設定。",
         noSnapshot: "尚無本機快照。",
@@ -718,6 +724,7 @@
       },
       subtitle: "頁面功能管理",
       settings: {
+        mcp: "將每日與各模型的用量彙總傳送至本機 MCP 伺服器。需先安裝本機應用程式。",
         pageButton: {
           title: "頁面按鈕",
           hint: "在用量記錄旁顯示 Codex Meter 按鈕。",
@@ -733,6 +740,7 @@
         countValue: "已儲存 {count} 份",
       },
       status: {
+        mcpFailed: "無法連接本機 MCP 服務。請檢查本機應用程式註冊與擴充功能 ID。",
         loading: "正在讀取本機資料…",
         saved: "已儲存設定。",
         noSnapshot: "尚無本機快照。",
@@ -916,6 +924,7 @@
       },
       subtitle: "ページ内機能の設定",
       settings: {
+        mcp: "日別およびモデル別の使用量の合計を、ローカルの MCP サーバーと共有します。ネイティブホストが必要です。",
         pageButton: {
           title: "ページ内ボタン",
           hint: "使用履歴の横に Codex Meter ボタンを表示します。",
@@ -931,6 +940,7 @@
         countValue: "{count} 件保存済み",
       },
       status: {
+        mcpFailed: "ローカルの MCP ホストの登録と拡張機能の ID を確認してください。",
         loading: "ローカルデータを読み込んでいます…",
         saved: "設定を保存しました。",
         noSnapshot: "スナップショットはまだありません。",
@@ -1114,6 +1124,7 @@
       },
       subtitle: "Réglages de la page",
       settings: {
+        mcp: "Partager les totaux quotidiens et par modèle avec le serveur MCP local. Nécessite l’hôte natif.",
         pageButton: {
           title: "Bouton sur la page",
           hint: "Afficher le bouton Codex Meter près de l’historique d’utilisation.",
@@ -1129,6 +1140,7 @@
         countValue: "Enregistrés : {count}",
       },
       status: {
+        mcpFailed: "Vérifiez l’enregistrement de l’hôte MCP local et l’ID de l’extension.",
         loading: "Lecture des données locales…",
         saved: "Réglages enregistrés.",
         noSnapshot: "Aucun instantané local pour le moment.",
@@ -1312,6 +1324,7 @@
       },
       subtitle: "Настройки расширения",
       settings: {
+        mcp: "Отправлять локальному серверу MCP дневные итоги и итоги по моделям. Требуется нативный хост.",
         pageButton: {
           title: "Кнопка на странице",
           hint: "Показывать кнопку Codex Meter рядом с историей использования.",
@@ -1327,6 +1340,7 @@
         countValue: "{count}",
       },
       status: {
+        mcpFailed: "Проверьте регистрацию локального хоста MCP и ID расширения.",
         loading: "Читаем локальные данные…",
         saved: "Настройки сохранены.",
         noSnapshot: "Локальных снимков пока нет.",
@@ -1510,6 +1524,7 @@
       },
       subtitle: "Ajustes de la página",
       settings: {
+        mcp: "Compartir los totales diarios y por modelo con el servidor MCP local. Requiere el host nativo.",
         pageButton: {
           title: "Botón en la página",
           hint: "Mostrar el botón de Codex Meter junto al historial de uso.",
@@ -1525,6 +1540,7 @@
         countValue: "Guardadas: {count}",
       },
       status: {
+        mcpFailed: "Comprueba el registro del host MCP local y el ID de la extensión.",
         loading: "Leyendo datos locales…",
         saved: "Ajustes guardados.",
         noSnapshot: "Aún no hay capturas locales.",
@@ -1708,6 +1724,7 @@
       },
       subtitle: "Einstellungen für die Seite",
       settings: {
+        mcp: "Tages- und Modellsummen mit dem lokalen MCP-Server teilen. Erfordert den nativen Host.",
         pageButton: {
           title: "Schaltfläche auf der Seite",
           hint: "Codex Meter neben dem Nutzungsverlauf anzeigen.",
@@ -1723,6 +1740,7 @@
         countValue: "Gespeichert: {count}",
       },
       status: {
+        mcpFailed: "Registrierung des lokalen MCP-Hosts und die Erweiterungs-ID prüfen.",
         loading: "Lokale Daten werden gelesen…",
         saved: "Einstellungen gespeichert.",
         noSnapshot: "Noch keine lokalen Momentaufnahmen.",

@@ -40,6 +40,8 @@
 
 # 中文
 
+可选的 [Codex 配额管理技能与只读 MCP 服务](mcp/README.md) 在 Chrome 关闭时也能读取当前额度。启用浏览器连接后，还可查看按天和模型汇总的 Token 用量。
+
 `Codex Meter` 是一个本地 Chrome 扩展，用来增强 ChatGPT 设置中的用量分析页。新版官方页面把 Work、Codex 等用量放在同一个「用量历史记录」区域；扩展会在该区域加入入口按钮和图表控制器，并用适配当前 ChatGPT 主题的页面内弹窗展示本周期 Credits、Tokens、缓存命中率、推算周额度、折算金额和每日明细。浏览器扩展弹窗作为管理面板，用来控制页面内按钮、图表入口、默认图表模式和本地快照。
 
 它不需要额外登录，也不会保存 ChatGPT Web token。刷新数据时，它只在当前页面内读取 ChatGPT 页面已经持有的鉴权信息，并请求同源的 ChatGPT Web usage 接口。
@@ -142,6 +144,8 @@ unzip -t codex-meter-extension.zip
 <a id="readme-en"></a>
 
 # English
+
+The optional [read-only MCP server and Codex quota skill](mcp/README.md) check the shared budget with Chrome closed. Connect the extension for daily and per-model token totals.
 
 `Codex Meter` is a local Chrome extension for the usage analytics page in ChatGPT settings. The current page combines Work, Codex, and other usage in one Usage history area. The extension adds an entry button and chart controls there, plus an in-page modal styled with the current ChatGPT theme for cycle Credits, Tokens, cache hit rate, projected weekly Credits, estimated value, and daily usage rows. The browser extension popup controls the in-page button, chart controls, default chart mode, and local snapshots.
 
