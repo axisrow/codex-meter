@@ -235,8 +235,9 @@
       if (!mcp.checked) {
         await chrome.permissions.remove(nativePermission);
       } else if (await chrome.permissions.request(nativePermission)) {
-        const response = await chrome.runtime.sendMessage({ type: "CQC_SYNC_MCP" });
-        if (!response?.ok) {
+        // A send that never answers (service worker gone) fails like a refused one.
+        const synced = await chrome.runtime.sendMessage({ type: "CQC_SYNC_MCP" }).then(response => response?.ok === true, () => false);
+        if (!synced) {
           await chrome.permissions.remove(nativePermission);
           setStatus(t("status.mcpFailed"), "error");
         }
