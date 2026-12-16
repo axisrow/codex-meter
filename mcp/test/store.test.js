@@ -33,6 +33,8 @@ test("a delayed reading uses the newer evidence and never reopens a spent budget
   const session = { session_id: "priority" };
   const now = Date.now();
   setPriority("priority", createHash("sha256").update("workspace:user").digest("hex"));
+  // A session the caller did not name leaves the daily decision to the hook that knows it.
+  assert.equal(check(now - 45_000, 30).canProceed, null);
   assert.equal(check(now - 40_000, 30, session).canProceed, true);
   // Readings that concurrent checks take milliseconds apart must not deny each other priority.
   assert.equal(check(now - 50_000, 31, session).canProceed, true);

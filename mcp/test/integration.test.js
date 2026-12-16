@@ -145,7 +145,9 @@ test("delegation resumes only after the backend grants permission again", async 
 
 test("priority is an explicit per-session switch that survives ordinary turns", async t => {
   const env = fixture(t);
-  const meta = id => ({ _meta: { sessionId: id } });
+  // Codex CLI 0.178.0 builds tools/call metadata in codex-rs/core/src/mcp_tool_call.rs:
+  // build_mcp_tool_call_request_meta adds callId, with_mcp_tool_call_ids_meta adds threadId and sessionId.
+  const meta = sessionId => ({ _meta: { callId: "call-1", threadId: "thread-A", ...(sessionId && { sessionId }) } });
   const a = { session_id: "A" };
   const b = { session_id: "B" };
   const request = { ...a, hook_event_name: "UserPromptSubmit", prompt: "приоритет вкл" };
@@ -161,15 +163,17 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.equal(active.reason, "daily_budget");
   assert.equal(active.remainingPoints, 0);
   // Activation takes the first observation, so its reading anchors the budget that other sessions share.
-  const shared = await check({});
+  const shared = await check(meta());
   assert.equal(shared.spentPoints, 15);
   assert.equal(shared.state, "paused");
-  assert.equal(shared.canProceed, false);
-  assert.equal(shared.priority, false);
-  // Codex names the calling session in request metadata. Arguments cannot select another session.
+  // The tool cannot decide the daily budget for a session the client did not name. The hook decides.
+  assert.equal(shared.canProceed, null);
+  assert.equal(shared.priority, null);
+  // Only sessionId selects the session. Arguments and threadId cannot.
   assert.equal((await check(meta("A"), { session_id: "B", priority: true })).canProceed, true);
   assert.equal((await check(meta("B"), { session_id: "A" })).canProceed, false);
-  assert.equal((await check({}, { session_id: "A" })).priority, false);
+  assert.equal((await check(meta(), { session_id: "A" })).priority, null);
+  assert.equal((await check({ _meta: { callId: "call-1", threadId: "A" } })).priority, null);
 
   // Only the user's own message switches priority. A subagent cannot enable it for its session.
   await hook(spent, "prompt", { ...request, ...b, agent_id: "subagent" });

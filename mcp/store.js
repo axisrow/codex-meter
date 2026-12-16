@@ -91,7 +91,8 @@ export function measure({ scope, usage }, tool, session) {
       const rows = weekly ? db.prepare(
         "SELECT at, until, remaining FROM samples WHERE scope=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
       ).all(scope, at, until) : [];
-      const priority = Boolean(session?.session_id && db.prepare(
+      const known = Boolean(session?.session_id);
+      const priority = known && Boolean(db.prepare(
         "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
       ).get(session.session_id, scope));
       // A reading older than a blocked or unverified observation is superseded. Newer samples that
@@ -103,12 +104,18 @@ export function measure({ scope, usage }, tool, session) {
       const now = Date.now();
       const fresh = at <= now && now - at < 90_000 && now < Date.parse(result.budgetUntil) &&
         usage.windows.every(w => now < Date.parse(w.resetsAt));
-      result.priority = priority;
+      // null marks a session the caller did not name: the tool cannot tell whether it has priority.
+      result.priority = known ? priority : null;
       result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
-      result.canProceed = fresh && usage.allowed === true && !blockedSince && (
-        result.state === "normal" || result.state === "caution" ||
-        (priority && result.reason === "daily_budget")
-      );
+      result.canProceed = false;
+      if (fresh && usage.allowed === true && !blockedSince) {
+        if (result.state !== "paused" || (priority && result.reason === "daily_budget")) {
+          result.canProceed = true;
+        } else if (!known && result.reason === "daily_budget") {
+          // The daily decision for an unnamed session belongs to this turn's hook, which knows it.
+          result.canProceed = null;
+        }
+      }
     } else if (tool === "get_usage_history") {
       result = history(db, scope, at);
     }
