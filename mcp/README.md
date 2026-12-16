@@ -12,7 +12,7 @@ codex plugin marketplace add "$PWD"
 codex plugin add codex-meter@codex-meter-local
 ```
 
-Open a new Codex session. Review and trust the two commands in `/hooks` before relying on them. Check `/mcp` for `codex-meter`, then ask “Use $codex-quota to check today's budget before starting work.” Some clients display the skill as `$codex-meter:codex-quota`. The plugin does not change your account or start a model request to check usage.
+Open a new Codex session. Review and trust the hook definitions in `/hooks` before relying on them. Check `/mcp` for `codex-meter`, then ask “Use $codex-quota to check today's budget before starting work.” Some clients display the skill as `$codex-meter:codex-quota`. The plugin does not change your account or start a model request to check usage.
 
 For an MCP client without plugin support, run `node /absolute/path/to/mcp/server.js` over stdio. For the tools alone in Codex, run `codex mcp add codex-meter -- node "$PWD/mcp/server.js"` after installing the dependencies. Unlike `.mcp.json`, this entry does not forward the profile directory, and Codex passes no `CODEX_HOME` to a stdio server by default. With separate work and personal profiles the server would then read the default account. Add `env_vars = ["CODEX_HOME"]` to `[mcp_servers.codex-meter]` in that profile's `config.toml`, or register one fixed profile with `codex mcp add codex-meter --env CODEX_HOME=/path/to/profile -- node "$PWD/mcp/server.js"`. Use one installation method to avoid duplicate registrations. Standalone MCP clients need their own policy for acting on the budget.
 
@@ -33,7 +33,17 @@ Daily spend covers the interval between the first and last observation that day.
 - `paused` applies when the daily allowance is spent, a real quota window is exhausted or Codex reports a block.
 - `unknown` applies when fresh weekly data cannot be verified or Codex has not confirmed usage permission. Check sign-in, connectivity and storage.
 
-`UserPromptSubmit` adds guidance without blocking questions. `PreToolUse` denies new agent launches and follow-ups for `paused` and `unknown`. Active work can still consume quota. Hooks cannot interrupt every model request, reserve spending for concurrent agents or enforce a service-wide cap. They require a client with trusted hooks.
+`UserPromptSubmit` adds guidance without blocking questions. `PreToolUse` denies new agent launches and follow-ups when `canProceed` is false. Active work can still consume quota. Hooks cannot interrupt every model request, reserve spending for concurrent agents or enforce a service-wide cap. They require a client with trusted hooks.
+
+## Priority for a single task
+
+Start your request with `[приоритет]` followed by a space or newline and the task. For example, `[приоритет] Заверши проверку отчёта`. The user prompt hook recognizes the marker only at the beginning. An ordinary new request, including `[обычный режим]`, clears the previous exception. Stop and Interrupt remove the matching grant. Request priority again for a new turn, including a follow-up in the same chat.
+
+The exception applies to one account, session and turn. Only a confirmed live account allowance can permit work beyond the local daily budget. The original state, reason, remaining balance and recorded spend stay intact. The skill warns about the overrun. Other sessions continue to observe the shared budget.
+
+`get_budget` reports `priority`, `overBudget` and `canProceed`. Call it without arguments. The Codex tool hook binds the lookup to the actual session and turn. An unscoped call gets the ordinary budget. No MCP tool can grant priority. Delegation is checked independently using the event's own IDs. Missing permission, unavailable readings, expired limits and account blocks still prevent delegation.
+
+The registration hook inspects the prefix locally. It stores only the session ID, turn ID and hashed account scope in SQLite. Enable the updated hooks in a trusted Codex project before relying on them.
 
 ## Optional Chrome history
 
