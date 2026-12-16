@@ -21,6 +21,10 @@ jobs:
         run: npm ci --prefix tests --ignore-scripts
       - name: Tests
         run: node --test tests/*.test.cjs tests/*.test.js
+      - name: Read-only MCP, quota hooks and native messaging
+        run: |
+          npm ci --prefix mcp --ignore-scripts
+          npm test --prefix mcp
       - name: Extension syntax and manifest
         run: |
           find codex-meter-extension -name '*.js' -print0 | xargs -0 -n1 node --check

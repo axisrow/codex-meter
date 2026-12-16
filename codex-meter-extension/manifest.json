@@ -4,6 +4,7 @@
   "version": "0.3.3",
   "description": "Local quota and token analytics for the ChatGPT usage page.",
   "permissions": ["storage", "tabs", "scripting"],
+  "optional_permissions": ["nativeMessaging"],
   "background": { "service_worker": "background.js" },
   "host_permissions": ["https://chatgpt.com/*"],
   "icons": {

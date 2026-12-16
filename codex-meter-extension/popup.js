@@ -223,6 +223,32 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const mcp = $("#shareMcp");
+  const nativePermission = { permissions: ["nativeMessaging"] };
+  chrome.permissions.contains(nativePermission).then(granted => {
+    mcp.checked = granted;
+    mcp.disabled = false;
+  });
+  mcp.addEventListener("change", async () => {
+    mcp.disabled = true;
+    try {
+      if (!mcp.checked) {
+        await chrome.permissions.remove(nativePermission);
+      } else if (await chrome.permissions.request(nativePermission)) {
+        const response = await chrome.runtime.sendMessage({ type: "CQC_SYNC_MCP" });
+        if (!response?.ok) {
+          await chrome.permissions.remove(nativePermission);
+          setStatus(t("status.mcpFailed"), "error");
+        }
+      }
+    } catch {
+      setStatus(t("status.mcpFailed"), "error");
+    } finally {
+      mcp.checked = await chrome.permissions.contains(nativePermission);
+      mcp.disabled = false;
+    }
+  });
+
   $("#showPageButton").addEventListener("change", (event) => {
     saveSettings({ showPageButton: event.target.checked }).catch(storageError);
   });

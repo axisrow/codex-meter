@@ -1,0 +1,8 @@
+{
+  "name": "codex-meter",
+  "version": "0.1.0",
+  "description": "Check the shared Codex quota before starting costly work or delegating.",
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json"
+}

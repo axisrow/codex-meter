@@ -1,0 +1,133 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { endianness, tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
+const root = join(import.meta.dirname, "..");
+const reset = Math.floor(Date.now() / 1000) + 4 * 86400;
+const scope = createHash("sha256").update("workspace:user").digest("hex");
+
+function fixture(t) {
+  const HOME = mkdtempSync(join(tmpdir(), "quota-test-"));
+  t.after(() => rmSync(HOME, { recursive: true, force: true }));
+  const executable = join(HOME, "codex");
+  writeFileSync(executable, `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const { HOME, USED, ACCOUNT, RESET } = process.env;
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  appendFileSync(HOME + "/calls", method + "\\n");
+  if (method === "initialized") return;
+  let result;
+  if (method === "initialize") result = {};
+  else if (method === "account/read" && params.refreshToken === false) result = { account: { type: "chatgpt" }, userId: "user" };
+  else if (method === "account/rateLimits/read" && params.excludeResetCreditDetails === true) {
+    result = { accountId: ACCOUNT, rateLimits: { primary: {
+      usedPercent: Number(USED), windowDurationMins: 10080, resetsAt: Number(RESET)
+    }}};
+  } else process.exit(1);
+  console.log(JSON.stringify({ id, result }));
+});
+`, { mode: 0o700 });
+  return { HOME, PATH: HOME + ":" + process.env.PATH, USED: "60", ACCOUNT: "workspace", RESET: String(reset) };
+}
+
+async function connect(t, env) {
+  const client = new Client({ name: "test", version: "1" });
+  const config = JSON.parse(readFileSync(join(root, ".mcp.json"))).mcpServers["codex-meter"];
+  await client.connect(new StdioClientTransport({ ...config, cwd: join(root, config.cwd), env }));
+  t.after(() => client.close());
+  return client;
+}
+
+async function hook(env, kind) {
+  const { hooks } = JSON.parse(readFileSync(join(root, "hooks/hooks.json")));
+  const group = kind === "agent" ? hooks.PreToolUse[0] : hooks.UserPromptSubmit[0];
+  if (kind === "agent") {
+    assert.match("spawn_agent", new RegExp(group.matcher));
+    assert.doesNotMatch("mcp__codex-meter__get_budget", new RegExp(group.matcher));
+  }
+  const child = spawn("sh", ["-c", group.hooks[0].command], { env: { ...env, PLUGIN_ROOT: root } });
+  child.stdin.end(JSON.stringify({ prompt: "Do not store me" }));
+  let output = "";
+  for await (const chunk of child.stdout) output += chunk;
+  return output && JSON.parse(output).hookSpecificOutput;
+}
+
+function publish(env, message) {
+  const body = Buffer.from(JSON.stringify(message));
+  const size = Buffer.alloc(4);
+  size["writeUInt32" + endianness()](body.length);
+  const r = spawnSync(process.execPath, [join(root, "native.js")], { input: Buffer.concat([size, body]), env });
+  assert.equal(r.status, 0, String(r.stderr));
+  assert.equal(r.stdout["readUInt32" + endianness()](0), r.stdout.length - 4);
+  return JSON.parse(r.stdout.subarray(4)).ok;
+}
+
+test("MCP advertises only reads and shares the same budget with concurrent hooks", async t => {
+  const env = fixture(t);
+  const client = await connect(t, env);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(t => t.name).sort(), ["get_budget", "get_usage", "get_usage_history"]);
+  assert.ok(tools.every(t => t.annotations.readOnlyHint && !t.annotations.destructiveHint));
+  const first = (await client.callTool({ name: "get_budget" })).structuredContent;
+  assert.equal(first.state, "normal");
+  assert.equal(first.allowancePoints, 10);
+  const depleted = { ...env, USED: "72" };
+  const [prompt, agent, second] = await Promise.all([
+    hook(depleted, "prompt"), hook(depleted, "agent"), connect(t, depleted),
+  ]);
+  assert.match(prompt.additionalContext, /paused/);
+  assert.equal(agent.permissionDecision, "deny");
+  assert.equal((await second.callTool({ name: "get_budget" })).structuredContent.spentPoints, 12);
+  const { daily } = (await second.callTool({ name: "get_usage_history" })).structuredContent;
+  assert.equal(daily[0].weeklyRemainingPercent, 28);
+  if (daily[0].date === first.observedAt.slice(0, 10)) assert.equal(daily[0].observedSpentPoints, 12);
+  assert.equal((await hook({ ...depleted, RESET: String(reset + 3) }, "agent")).permissionDecision, "deny");
+  assert.equal(await hook({ ...depleted, ACCOUNT: "other" }, "agent"), "");
+  assert.equal(await hook({ ...depleted, RESET: String(reset + 86400) }, "agent"), "");
+  const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
+  assert.deepEqual(new Set(calls), new Set(["initialize", "initialized", "account/read", "account/rateLimits/read"]));
+});
+
+test("Chrome is optional. Only matching validated aggregates reach usage history", async t => {
+  const env = fixture(t);
+  const client = await connect(t, env);
+  const history = async () => (await client.callTool({ name: "get_usage_history" })).structuredContent;
+  const initial = await history();
+  assert.equal(initial.browser, null);
+  assert.equal(initial.daily[0].observedSpentPoints, null);
+  const message = {
+    type: "usage", scope, observedAt: "2026-01-03T00:00:00.000Z",
+    startDate: "2026-01-01", endDate: "2026-01-03",
+    days: [{ date: "2026-01-01", tokens: 200 }], models: [{ model: "example", tokens: 200 }],
+  };
+  assert.equal(publish(env, { ...message, pageUrl: "private" }), false);
+  assert.equal(publish(env, { ...message, scope: "f".repeat(64) }), true);
+  assert.equal((await history()).browser, null);
+  assert.equal(publish(env, message), true);
+  assert.equal(publish(env, { ...message, observedAt: "2026-01-02T00:00:00.000Z", models: [] }), true);
+  const data = await history();
+  assert.deepEqual(data.browser.models, message.models);
+  assert.deepEqual(data.browser.days, message.days);
+  assert.equal(data.daily[0].weeklyRemainingPercent, 40);
+  assert.ok(!JSON.stringify(data).includes(scope));
+});
+
+test("expired data never authorizes delegation, even after a successful read", async t => {
+  const env = fixture(t);
+  const current = await connect(t, env);
+  assert.equal((await current.callTool({ name: "get_usage" })).structuredContent.windows.length, 1);
+  const expired = { ...env, RESET: "1" };
+  const client = await connect(t, expired);
+  const result = await client.callTool({ name: "get_budget" });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.state, "unknown");
+  assert.equal((await hook(expired, "agent")).permissionDecision, "deny");
+  assert.match((await hook(expired, "prompt")).additionalContext, /unknown/);
+});

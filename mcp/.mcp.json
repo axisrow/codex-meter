@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codex-meter": {
+      "command": "node",
+      "cwd": ".",
+      "env_vars": ["CODEX_HOME"],
+      "args": ["server.js"]
+    }
+  }
+}
