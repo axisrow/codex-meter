@@ -171,8 +171,9 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.equal((await check(meta("B"), { session_id: "A" })).canProceed, false);
   assert.equal((await check({}, { session_id: "A" })).priority, false);
 
-  await hook(spent, "prompt", { ...request, agent_id: "subagent" });
-  assert.equal((await check(meta("A"))).priority, true);
+  // Only the user's own message switches priority. A subagent cannot enable it for its session.
+  await hook(spent, "prompt", { ...request, ...b, agent_id: "subagent" });
+  assert.equal((await check(meta("B"))).priority, false);
   const next = await hook(spent, "prompt", { ...request, turn_id: "two", prompt: "продолжай" });
   assert.match(next.additionalContext, /daily overrun/);
   assert.equal(await hook(spent, "agent", a), "");

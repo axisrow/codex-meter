@@ -12,7 +12,8 @@ function open() {
   db.exec(
     "CREATE TABLE IF NOT EXISTS samples (scope TEXT, at INTEGER, until INTEGER, remaining REAL, PRIMARY KEY(scope, at));" +
     "CREATE TABLE IF NOT EXISTS browser (scope TEXT PRIMARY KEY, at INTEGER, report TEXT);" +
-    "CREATE TABLE IF NOT EXISTS session_priority (session TEXT PRIMARY KEY, scope TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS session_priority (session TEXT PRIMARY KEY, scope TEXT NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS blocks (scope TEXT, at INTEGER, PRIMARY KEY(scope, at))"
   );
   return db;
 }
@@ -79,6 +80,10 @@ export function measure({ scope, usage }, tool, session) {
     if (weekly) {
       db.prepare("INSERT OR IGNORE INTO samples VALUES (?, ?, ?, ?)").run(scope, at, until, weekly.remainingPercent);
     }
+    // The weekly balance alone cannot show a short-window limit or a missing permission.
+    if (usage.allowed !== true || usage.windows.some(w => w.remainingPercent === 0)) {
+      db.prepare("INSERT OR IGNORE INTO blocks VALUES (?, ?)").run(scope, at);
+    }
     let result = usage;
     if (tool === "get_budget") {
       // The service sometimes reports the same reset a few seconds apart. Rows newer than this
@@ -89,18 +94,20 @@ export function measure({ scope, usage }, tool, session) {
       const priority = Boolean(session?.session_id && db.prepare(
         "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
       ).get(session.session_id, scope));
-      // A late positive reading must not borrow priority over a newer observation of an exhausted
-      // account. Newer samples above zero already tighten the remainder through the lowest balance.
-      const exhaustedSince = rows.some(row => row.at > at && row.remaining === 0);
+      // A reading older than a blocked or unverified observation is superseded. Newer samples that
+      // are allowed and above zero already tighten the remainder through the lowest balance.
+      const blockedSince = Boolean(db.prepare(
+        "SELECT 1 FROM blocks WHERE scope=? AND at>? LIMIT 1"
+      ).get(scope, at));
       result = budget(usage, rows);
       const now = Date.now();
       const fresh = at <= now && now - at < 90_000 && now < Date.parse(result.budgetUntil) &&
         usage.windows.every(w => now < Date.parse(w.resetsAt));
       result.priority = priority;
       result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
-      result.canProceed = fresh && usage.allowed === true && (
+      result.canProceed = fresh && usage.allowed === true && !blockedSince && (
         result.state === "normal" || result.state === "caution" ||
-        (priority && !exhaustedSince && result.reason === "daily_budget")
+        (priority && result.reason === "daily_budget")
       );
     } else if (tool === "get_usage_history") {
       result = history(db, scope, at);
