@@ -65,10 +65,11 @@ export function measure({ scope, usage }, tool) {
     }
     let result = usage;
     if (tool === "get_budget") {
-      // The service sometimes reports the same reset a few seconds apart.
+      // The service sometimes reports the same reset a few seconds apart. Rows newer than this
+      // reading stay included, so one processed late cannot reopen the budget they closed.
       const rows = weekly ? db.prepare(
-        "SELECT at, until, remaining FROM samples WHERE scope=? AND at<=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
-      ).all(scope, at, at, until) : [];
+        "SELECT at, until, remaining FROM samples WHERE scope=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
+      ).all(scope, at, until) : [];
       result = budget(usage, rows);
     } else if (tool === "get_usage_history") {
       result = history(db, scope, at);
