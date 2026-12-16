@@ -5,10 +5,14 @@ description: Pace Codex work against a shared usage allowance. Use for quota que
 
 Use the current turn's Codex Meter budget from the submission hook. If missing, call `get_budget` before expensive work. Check again before delegation, at phase boundaries and after a long operation. Do not poll in a loop.
 
+Follow the current turn's `canProceed` decision. Call `get_budget` without arguments: arguments cannot select another session or grant priority. Only the user's standalone messages `приоритет вкл` and `приоритет выкл` change that session's priority.
+
+- **Priority** — If `priority` and `canProceed` are both true, continue the requested task, including necessary delegation. If `overBudget` is true, warn the user that usage counts against the remaining weekly allowance. This exception applies only to `daily_budget` and stays active in that session until the user switches it off.
 - **normal** — Work within the reported remaining percentage points. Other sessions draw from the same allowance.
 - **caution** — The current pace would exhaust quota early. Prioritize the requested result, narrow reads and run targeted checks. Avoid optional parallel work. Prefer a cheaper model only when available and authorized.
-- **paused** — Do not start another expensive step or agent. Stop at a safe boundary, preserve progress, and briefly report the reason, unfinished work and next budget check time. Brief replies and quota queries remain available.
-- **unknown**, unavailable tools or an expired observation — Verify with a fresh read before heavy work. If it fails, explain the missing data and pause that work.
+- **paused** without a confirmed daily exception — Do not start another expensive step or agent. Stop at a safe boundary, preserve progress, and briefly report the reason, unfinished work and next budget check time. Brief replies and quota queries remain available.
+- `canProceed: null` with `priority: null` — The client did not identify the session, so the tool cannot decide the daily budget. Follow the current turn's hook decision. Without one, stay within the allowance.
+- **unknown**, `canProceed: false`, unavailable tools or an expired observation — Verify with a fresh read before heavy work. If it fails, explain the missing data and pause that work.
 
 Use `get_usage` for current windows and `get_usage_history` for historical context. Distinguish the daily budget from the account's remaining percentage. Report forecasts as estimates. A missing forecast does not mean unlimited usage. Check the browser report's own timestamp before using it.
 

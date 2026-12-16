@@ -45,7 +45,7 @@ async function connect(t, env) {
   return client;
 }
 
-async function hook(env, kind) {
+async function hook(env, kind, event = {}) {
   const { hooks } = JSON.parse(readFileSync(join(root, "hooks/hooks.json")));
   const group = kind === "agent" ? hooks.PreToolUse[0] : hooks.UserPromptSubmit[0];
   if (kind === "agent") {
@@ -53,10 +53,12 @@ async function hook(env, kind) {
     assert.doesNotMatch("mcp__codex-meter__get_budget", new RegExp(group.matcher));
   }
   const child = spawn("sh", ["-c", group.hooks[0].command], { env: { ...env, PLUGIN_ROOT: root } });
-  child.stdin.end(JSON.stringify({ prompt: "Do not store me" }));
+  child.stdin.end(JSON.stringify({ prompt: "Do not store me", ...event }));
   let output = "";
   for await (const chunk of child.stdout) output += chunk;
-  return output && JSON.parse(output).hookSpecificOutput;
+  if (!output) return "";
+  const result = JSON.parse(output);
+  return result.hookSpecificOutput ?? result;
 }
 
 function publish(env, message) {
@@ -139,4 +141,57 @@ test("delegation resumes only after the backend grants permission again", async 
   assert.equal(await decision(""), "deny");
   assert.match((await hook({ ...env, ALLOWED: "" }, "prompt")).additionalContext, /permission_unverified/);
   assert.equal(await hook({ ...env, ALLOWED: "true" }, "agent"), "");
+});
+
+test("priority is an explicit per-session switch that survives ordinary turns", async t => {
+  const env = fixture(t);
+  // Codex CLI 0.178.0 builds tools/call metadata in codex-rs/core/src/mcp_tool_call.rs:
+  // build_mcp_tool_call_request_meta adds callId, with_mcp_tool_call_ids_meta adds threadId and sessionId.
+  const meta = sessionId => ({ _meta: { callId: "call-1", threadId: "thread-A", ...(sessionId && { sessionId }) } });
+  const a = { session_id: "A" };
+  const b = { session_id: "B" };
+  const request = { ...a, hook_event_name: "UserPromptSubmit", prompt: "приоритет вкл" };
+  const spent = { ...env, USED: "75" };
+  const client = await connect(t, spent);
+  const check = async (params, args) =>
+    (await client.callTool({ name: "get_budget", arguments: args, ...params })).structuredContent;
+  assert.deepEqual(await hook(env, "prompt", request), { decision: "block", reason: "Приоритет сессии включён." });
+  const active = await check(meta("A"));
+  assert.equal(active.priority, true);
+  assert.equal(active.canProceed, true);
+  assert.equal(active.overBudget, true);
+  assert.equal(active.reason, "daily_budget");
+  assert.equal(active.remainingPoints, 0);
+  // Activation takes the first observation, so its reading anchors the budget that other sessions share.
+  const shared = await check(meta());
+  assert.equal(shared.spentPoints, 15);
+  assert.equal(shared.state, "paused");
+  // The tool cannot decide the daily budget for a session the client did not name. The hook decides.
+  assert.equal(shared.canProceed, null);
+  assert.equal(shared.priority, null);
+  // Only sessionId selects the session. Arguments and threadId cannot.
+  assert.equal((await check(meta("A"), { session_id: "B", priority: true })).canProceed, true);
+  assert.equal((await check(meta("B"), { session_id: "A" })).canProceed, false);
+  assert.equal((await check(meta(), { session_id: "A" })).priority, null);
+  assert.equal((await check({ _meta: { callId: "call-1", threadId: "A" } })).priority, null);
+
+  // Only the user's own message switches priority. A subagent cannot enable it for its session.
+  await hook(spent, "prompt", { ...request, ...b, agent_id: "subagent" });
+  assert.equal((await check(meta("B"))).priority, false);
+  const next = await hook(spent, "prompt", { ...request, turn_id: "two", prompt: "продолжай" });
+  assert.match(next.additionalContext, /daily overrun/);
+  assert.equal(await hook(spent, "agent", a), "");
+  assert.equal((await hook(spent, "agent", b)).permissionDecision, "deny");
+  for (const change of [{ USED: "100" }, { ALLOWED: "false" }, { ALLOWED: "" }, { RESET: "1" }]) {
+    assert.equal((await hook({ ...spent, ...change }, "agent", a)).permissionDecision, "deny");
+  }
+  const other = await connect(t, { ...spent, ACCOUNT: "other" });
+  assert.equal((await other.callTool({ name: "get_budget", ...meta("A") })).structuredContent.priority, false);
+  await hook(spent, "prompt", { ...request, prompt: "объясни приоритет выкл" });
+  assert.equal((await check(meta("A"))).priority, true);
+  const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "ПРИОРИТЕТ ВЫКЛ" });
+  assert.equal(off.reason, "Приоритет сессии выключен.");
+  assert.equal((await check(meta("A"))).canProceed, false);
+  await hook(spent, "prompt", { ...request, prompt: "[приоритет] finish" });
+  assert.equal((await check(meta("A"))).priority, false);
 });
