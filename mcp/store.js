@@ -89,6 +89,9 @@ export function measure({ scope, usage }, tool, session) {
       const priority = Boolean(session?.session_id && db.prepare(
         "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
       ).get(session.session_id, scope));
+      // A late positive reading must not borrow priority over a newer observation of an exhausted
+      // account. Newer samples above zero already tighten the remainder through the lowest balance.
+      const exhaustedSince = rows.some(row => row.at > at && row.remaining === 0);
       result = budget(usage, rows);
       const now = Date.now();
       const fresh = at <= now && now - at < 90_000 && now < Date.parse(result.budgetUntil) &&
@@ -97,7 +100,7 @@ export function measure({ scope, usage }, tool, session) {
       result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
       result.canProceed = fresh && usage.allowed === true && (
         result.state === "normal" || result.state === "caution" ||
-        (priority && result.reason === "daily_budget")
+        (priority && !exhaustedSince && result.reason === "daily_budget")
       );
     } else if (tool === "get_usage_history") {
       result = history(db, scope, at);

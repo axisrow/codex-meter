@@ -13,12 +13,6 @@
         "hooks": [
           { "type": "command", "command": "node \"$PLUGIN_ROOT/hook.js\" agent", "timeout": 15 }
         ]
-      },
-      {
-        "matcher": "^mcp__codex[-_]meter__get_budget$",
-        "hooks": [
-          { "type": "command", "command": "node \"$PLUGIN_ROOT/hook.js\" context", "timeout": 3 }
-        ]
       }
     ]
   }

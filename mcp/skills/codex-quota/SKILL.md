@@ -5,7 +5,7 @@ description: Pace Codex work against a shared usage allowance. Use for quota que
 
 Use the current turn's Codex Meter budget from the submission hook. If missing, call `get_budget` before expensive work. Check again before delegation, at phase boundaries and after a long operation. Do not poll in a loop.
 
-Follow the current turn's `canProceed` decision. Call `get_budget` without arguments so the trusted hook can supply the current session. Never supply another session's ID or grant priority yourself. Only the user's standalone messages `приоритет вкл` and `приоритет выкл` change that session's priority.
+Follow the current turn's `canProceed` decision. Call `get_budget` without arguments: Codex identifies the calling session itself, and arguments cannot select another session or grant priority. Only the user's standalone messages `приоритет вкл` and `приоритет выкл` change that session's priority.
 
 - **Priority** — If `priority` and `canProceed` are both true, continue the requested task, including necessary delegation. If `overBudget` is true, warn the user that usage counts against the remaining weekly allowance. This exception applies only to `daily_budget` and stays active in that session until the user switches it off.
 - **normal** — Work within the reported remaining percentage points. Other sessions draw from the same allowance.
