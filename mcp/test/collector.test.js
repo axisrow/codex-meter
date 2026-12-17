@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { normalizeUsage } from "../codex.js";
+import { normalizeUsage, ReadError } from "../codex.js";
 import { startCollector } from "../collector.js";
 import { open, query } from "../store.js";
 
@@ -11,7 +11,7 @@ function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "meter-collector-"));
   const home = homedir();
   process.env.HOME = dir;
-  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse("2026-12-17T06:00:00Z") });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-12-17T06:00:00Z") });
   const db = open();
   t.after(() => {
     db.close();
@@ -27,90 +27,139 @@ const sample = (now, seconds = 604800) => normalizeUsage("user", {
   rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor((now + seconds * 1000) / 1000) } },
 }, now);
 
-test("one collector renews every minute, fails closed and recovers without any agent request", async t => {
+test("retry delays follow failure completion, keep the last reading and reset after recovery", async t => {
   const db = fixture(t);
   const initial = Date.now();
   let requests = 0;
-  const stop = startCollector(db, () => ({
+  let offline = false;
+  const collector = startCollector(db, () => ({
     async read() {
-      if (++requests === 2) throw new Error("offline");
+      requests++;
+      if (offline) throw new ReadError("account_timeout");
       return sample(Date.now(), 604800 - (Date.now() - initial) / 1000);
     },
     close() {},
   }));
-  assert.equal(query(db, "get_budget", "a"), null);
-  await Promise.resolve();
-  for (let i = 0; i < 11; i++) t.mock.timers.tick(5_000);
-  t.mock.timers.tick(4_999);
-  assert.equal(query(db, "get_budget", "a").canProceed, true);
-  assert.equal(requests, 1);
-  t.mock.timers.tick(1);
-  await Promise.resolve();
-  assert.throws(() => query(db, "get_budget", "a"), { lastReadingAgeSeconds: 60 });
+  const read = () => query(db, "get_budget", "a");
+  assert.equal(read().reason, "loading");
+  await collector.pending;
+  assert.equal(read().canProceed, true);
+  offline = true;
+  t.mock.timers.tick(60_000);
+  await collector.pending;
+  for (const delay of [5, 15, 30, 60, 60]) {
+    const failed = read();
+    assert.equal(failed.reason, "account_timeout");
+    assert.equal(failed.canProceed, null);
+    assert.equal(failed.weeklyRemainingPercent, undefined);
+    assert.equal(failed.lastReadingAgeSeconds, (Date.now() - initial) / 1000);
+    const status = query(db, "status", "a");
+    assert.equal(status.weeklyRemainingPercent, 70);
+    assert.equal(status.canProceed, null);
+    assert.equal(Date.parse(failed.retryAt) - Date.now(), delay * 1000);
+    const before = requests;
+    t.mock.timers.tick(delay * 1000 - 1);
+    assert.equal(requests, before);
+    t.mock.timers.tick(1);
+    await collector.pending;
+    assert.equal(requests, before + 1);
+  }
   assert.equal(db.prepare("SELECT count(*) AS n FROM samples").get().n, 1);
-  for (let i = 0; i < 12; i++) t.mock.timers.tick(5_000);
-  await Promise.resolve();
-  assert.equal(requests, 3);
-  assert.equal(query(db, "get_budget", "a").canProceed, true);
-  stop();
-  assert.equal(query(db, "get_budget", "a"), null);
+  offline = false;
+  t.mock.timers.tick(60_000);
+  await collector.pending;
+  assert.equal(read().canProceed, true);
+  offline = true;
+  t.mock.timers.tick(60_000);
+  await collector.pending;
+  assert.equal(Date.parse(read().retryAt) - Date.now(), 5000);
+  collector.stop();
 });
 
-test("a late result from a displaced owner cannot overwrite its successor or the ledger", async t => {
+test("restarting preserves the display snapshot and ignores a late result after stop", async t => {
   const db = fixture(t);
-  const slow = Promise.withResolvers();
-  const old = startCollector(db, () => ({ read: () => slow.promise, close() {} }));
-  db.exec("UPDATE live_quota SET lease_until=0");
-  const next = startCollector(db, () => ({ read: async () => sample(Date.now()), close() {} }));
-  await Promise.resolve();
-  const late = sample(Date.now() - 1);
-  late.usage.allowed = false;
-  slow.resolve(late);
-  await Promise.resolve();
-  old();
-  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  const late = Promise.withResolvers();
+  let reads = 0;
+  const old = startCollector(db, () => ({
+    read: () => ++reads === 1 ? Promise.resolve(sample(Date.now())) : late.promise,
+    close() {},
+  }));
+  await old.pending;
+  t.mock.timers.tick(60_000);
+  old.stop();
+  const next = startCollector(db, () => ({ read: async () => { throw new Error("private info"); }, close() {} }));
+  await next.pending;
+  const blocked = sample(Date.now());
+  blocked.usage.allowed = false;
+  late.resolve(blocked);
+  await old.pending;
+  const status = query(db, "status", "a");
+  assert.equal(status.reason, "storage");
+  assert.equal(status.weeklyRemainingPercent, 70);
+  assert.equal(status.canProceed, null);
   assert.equal(db.prepare("SELECT count(*) AS n FROM blocks").get().n, 0);
-  next();
+  next.stop();
 });
 
-test("a 90-second-old sample, expired window or changed profile cannot grant priority", async t => {
+test("a stale sample or an expired window only warns, and other profiles have no cached data", async t => {
   const db = fixture(t);
-  const stop = startCollector(db, () => ({ read: async () => sample(Date.now()), close() {} }));
-  await Promise.resolve();
+  const collector = startCollector(db, () => ({ read: async () => sample(Date.now()), close() {} }));
+  await collector.pending;
   const now = Date.now();
   const read = ts => query(db, "get_budget", "a", ts);
-  db.prepare("UPDATE live_quota SET lease_until=?").run(now + 95_000);
   assert.equal(read(now + 89_999).canProceed, true);
-  assert.equal(read(now + 90_000), null);
-  db.prepare("UPDATE live_quota SET snapshot=?").run(JSON.stringify(sample(now, 10)));
-  assert.equal(read(now + 10_000), null);
+  assert.equal(read(now + 90_000).reason, "stale");
+  db.prepare("UPDATE quota_state SET snapshot=?").run(JSON.stringify(sample(now, 10)));
+  assert.equal(read(now + 10_000).canProceed, null);
   const previous = process.env.CODEX_HOME;
   try {
     process.env.CODEX_HOME = join(homedir(), "other-profile");
-    assert.equal(read(now), null);
+    assert.equal(read(now).reason, "not_started");
+    assert.equal(query(db, "status", "a").weeklyRemainingPercent, undefined);
   } finally {
     if (previous == null) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = previous;
-    stop();
+    collector.stop();
   }
 });
 
-test("a quota update keeps the last reading while an account change withdraws it", async t => {
+test("a quota notification keeps the reading, account change hides even the cached numbers", async t => {
   const db = fixture(t);
   let invalidate;
   let reads = 0;
-  const stop = startCollector(db, callback => {
+  const collector = startCollector(db, callback => {
     invalidate = callback;
-    // The first read lands at once; the next one stays pending.
     return { read: () => ++reads === 1 ? Promise.resolve(sample(Date.now())) : new Promise(() => {}), close() {} };
   });
-  await new Promise(setImmediate);
-  assert.equal(query(db, "get_budget", "a").canProceed, true);
-  invalidate(false);
-  await new Promise(setImmediate);
+  await collector.pending;
+  invalidate("quota");
+  t.mock.timers.tick(0);
   assert.equal(reads, 2);
   assert.equal(query(db, "get_budget", "a").canProceed, true);
-  invalidate(true);
-  assert.equal(query(db, "get_budget", "a"), null);
-  stop();
+  invalidate("account");
+  assert.equal(query(db, "get_budget", "a").reason, "loading");
+  assert.equal(query(db, "status", "a").weeklyRemainingPercent, undefined);
+  collector.stop();
+});
+
+test("disconnects back off, and a wake past the scheduled time triggers one read", async t => {
+  const db = fixture(t);
+  let requests = 0;
+  let invalidate;
+  const collector = startCollector(db, callback => {
+    invalidate = callback;
+    return { async read() { requests++; return sample(Date.now()); }, close() {} };
+  });
+  await collector.pending;
+  invalidate("disconnected");
+  assert.equal(query(db, "get_budget", "a").reason, "disconnected");
+  t.mock.timers.tick(5000);
+  await collector.pending;
+  t.mock.timers.setTime(Date.now() + 3_600_000);
+  assert.equal(query(db, "get_budget", "a").reason, "stale");
+  t.mock.timers.tick(5000);
+  await collector.pending;
+  assert.equal(requests, 3);
+  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  collector.stop();
 });

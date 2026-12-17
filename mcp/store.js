@@ -17,7 +17,7 @@ export function open({ readOnly = false } = {}) {
   // Hooks read with a 20 ms budget while the collector writes. WAL keeps readers off the writer's lock.
   db.exec("PRAGMA journal_mode=WAL");
   db.exec(
-    "CREATE TABLE IF NOT EXISTS live_quota (profile TEXT PRIMARY KEY, owner TEXT, lease_until INTEGER, status TEXT, snapshot TEXT);" +
+    "CREATE TABLE IF NOT EXISTS quota_state (profile TEXT PRIMARY KEY, status TEXT NOT NULL, snapshot TEXT, retry_at INTEGER);" +
     "CREATE TABLE IF NOT EXISTS samples (scope TEXT, at INTEGER, until INTEGER, remaining REAL, PRIMARY KEY(scope, at));" +
     "CREATE TABLE IF NOT EXISTS browser (scope TEXT PRIMARY KEY, at INTEGER, report TEXT);" +
     "CREATE TABLE IF NOT EXISTS session_priority (session TEXT PRIMARY KEY, scope TEXT NOT NULL);" +
@@ -67,7 +67,7 @@ export function profileKey() {
   return createHash("sha256").update(profile).digest("hex");
 }
 
-// Called inside the collector's transaction, after verifying lease ownership.
+// Publish the observation and the ledger change in the same transaction.
 export function record(db, { scope, usage }) {
   const at = Date.parse(usage.observedAt);
   const weekly = usage.windows.find(w => w.minutes === 10080);
@@ -100,8 +100,12 @@ export function decision(db, sample, sessionId, now = Date.now()) {
   const blockedSince = db.prepare("SELECT 1 FROM blocks WHERE scope=? AND at>? LIMIT 1").get(scope, at);
   result.priority = priority;
   result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
+  if (priority && result.reason === "daily_budget" && usage.allowed == null) {
+    result.state = "unknown";
+    result.reason = "permission_unverified";
+  }
   result.canProceed = false;
-  // query() only passes on a sample that current() has verified as fresh.
+  if (!blockedSince && result.state === "unknown") result.canProceed = null;
   if (usage.allowed === true && !blockedSince && now < Date.parse(result.budgetUntil)) {
     // When the client omits the session ID the prompt hook decides the daily exception.
     result.canProceed = result.reason === "daily_budget" ? priority : result.state !== "paused";
@@ -115,36 +119,36 @@ function fresh(usage, now) {
 }
 
 function current(db, now) {
-  const row = db.prepare("SELECT status, lease_until, snapshot FROM live_quota WHERE profile=?").get(profileKey());
-  if (!row || row.lease_until <= now || row.status === "loading") return null;
-  const sample = JSON.parse(row.snapshot);
-  if (row.status !== "ready") {
-    const observedAt = sample?.usage.observedAt;
-    const error = new Error("Quota refresh failed");
-    if (observedAt) error.lastReadingAgeSeconds = Math.max(0, Math.floor((now - Date.parse(observedAt)) / 1000));
-    throw error;
-  }
-  return fresh(sample.usage, now) ? sample : null;
+  const row = db.prepare("SELECT status, snapshot, retry_at FROM quota_state WHERE profile=?").get(profileKey());
+  const sample = JSON.parse(row?.snapshot ?? null);
+  const reason = row?.status === "ready" ? (sample && fresh(sample.usage, now) ? null : "stale")
+    : row?.status ?? "not_started";
+  return { sample, reason, retryAt: row?.retry_at };
 }
 
-export function unavailable(error) {
+export function unavailable(reason = "storage", retryAt, usage, now = Date.now()) {
   return {
-    state: "unknown", canProceed: false, priority: null, overBudget: null,
-    reason: "No fresh local quota. Check get_budget before heavy work.",
-    lastReadingAgeSeconds: error?.lastReadingAgeSeconds ?? null,
+    state: "unknown", canProceed: null, priority: null, overBudget: null, reason,
+    lastReadingAgeSeconds: usage ? Math.max(0, Math.floor((now - Date.parse(usage.observedAt)) / 1000)) : null,
+    retryAt: retryAt ? new Date(retryAt).toISOString() : null,
   };
 }
 
 export function query(db, tool, sessionId, now = Date.now()) {
   db.exec("BEGIN");
   try {
-    const sample = current(db, now);
-    if (!sample) return null;
-    if (tool === "get_usage") return sample.usage;
-    if (tool === "get_usage_history") return history(db, sample.scope, Date.parse(sample.usage.observedAt));
-    const result = decision(db, sample, sessionId, now);
-    if (result.budgetUntil && now >= Date.parse(result.budgetUntil)) return null;
-    return result;
+    const { sample, reason, retryAt } = current(db, now);
+    if (!reason && tool === "get_usage") return sample.usage;
+    if (!reason && tool === "get_usage_history") return history(db, sample.scope, Date.parse(sample.usage.observedAt));
+    const result = sample && (!reason || tool === "status") ? decision(db, sample, sessionId, now) : null;
+    if (!reason && (!result.budgetUntil || now < Date.parse(result.budgetUntil))) return result;
+
+    const warning = unavailable(reason ?? "stale", retryAt, sample?.usage, now);
+    if (tool !== "status") return warning;
+    // Only the local status command may display historical numbers. Never reuse their decision.
+    if (result) return { ...result, ...warning, priority: result.priority };
+    if (!db.prepare("SELECT 1 FROM session_priority WHERE session=?").get(sessionId)) warning.priority = false;
+    return warning;
   } finally {
     db.exec("COMMIT");
   }
@@ -157,8 +161,8 @@ export function setPriority(sessionId, enabled) {
   try {
     db.exec("BEGIN IMMEDIATE");
     if (enabled) {
-      const sample = current(db, Date.now());
-      if (!sample) throw new Error("Fresh account unavailable");
+      const { sample, reason } = current(db, Date.now());
+      if (reason) throw new Error("Fresh account unavailable");
       db.prepare("INSERT OR REPLACE INTO session_priority VALUES (?, ?)").run(sessionId, sample.scope);
     } else {
       db.prepare("DELETE FROM session_priority WHERE session=?").run(sessionId);

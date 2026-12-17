@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Два независимых продукта без общего кода. Единственная связь — контракт Native Messaging между расширением и MCP-сервером.
 
 - `codex-meter-extension/` — Chrome MV3 extension без сборки (нет npm, бандлера, линтера). Классические скрипты: каждый файл — IIFE, прикрепляющий API к `window.CodexMeter*`. Дополняет `https://chatgpt.com/settings/usage?tab=analytics`: кнопка и панель со статистикой Credits/Tokens, переключатель `Official / Meter` в графике ChatGPT, popup управления, страница архива `history.html`.
-- `mcp/` — read-only MCP-сервер на stdio (Node ≥ 24, ESM), распространяется как Codex-плагин: инструменты `get_usage`, `get_usage_history`, `get_budget`, skill `codex-quota`, хуки `UserPromptSubmit` и `PreToolUse`. Читает квоту через `codex app-server`, работает при закрытом Chrome.
+- `mcp/` — read-only MCP-сервер на Streamable HTTP или отдельном stdio (Node ≥ 24, ESM), распространяется как Codex-плагин: инструменты `get_usage`, `get_usage_history`, `get_budget`, skill `codex-quota`, хуки `UserPromptSubmit` и `PreToolUse`. Читает квоту через `codex app-server`, работает при закрытом Chrome.
 
 ## Команды
 
@@ -30,12 +30,12 @@ node -e 'JSON.parse(require("node:fs").readFileSync("codex-meter-extension/manif
 Источник истины по командам — `.github/workflows/ci.yml`.
 
 - Расширение запускается только вручную: `chrome://extensions` → Developer mode → Load unpacked → `codex-meter-extension/`; после правок перезагрузить расширение и обновить вкладку ChatGPT.
-- MCP локально: `node mcp/server.js` (stdio, нужен авторизованный `codex` CLI в PATH). Установка Codex-плагина и регистрация нативного хоста описаны в `mcp/README.md`.
+- Установка MCP на macOS через `node mcp/install.js`, для отдельного клиента stdio через `node mcp/server.js`. Установка Codex-плагина и регистрация нативного хоста описаны в `mcp/README.md`.
 
 ## Архитектура
 
 - Слои расширения и его контракты данных — `codex-meter-extension/ARCHITECTURE.md`.
-- Устройство MCP, параметры lease и семантика бюджета — `mcp/README.md`.
+- Устройство MCP, установка LaunchAgent и семантика бюджета — `mcp/README.md`.
 - Архив baseline — `docs/quota-archive.md`.
 
 Ниже — только то, чего в этих документах нет.
@@ -57,11 +57,11 @@ node -e 'JSON.parse(require("node:fs").readFileSync("codex-meter-extension/manif
 
 ### MCP
 
-- Каждый подключённый MCP-сервер запускает `collector.js`; квоту через `codex.js` читает только владелец lease в таблице `live_quota` и в одной транзакции `BEGIN IMMEDIATE` пишет снапшот и общую историю (`record()`). Остальные серверы читают снапшот через `query()`.
-- Хуки (`hook.js prompt|agent`) читают локальный снимок через `query()` без запуска Codex и сетевых запросов. `квота вкл` / `quota on` включают контроль дневного бюджета, `квота выкл` / `quota off` разрешают перерасход только в текущей сессии (`priority: true`). `квота статус` / `quota status` только показывают состояние.
+- На macOS один LaunchAgent запускает `server.js --http`. Все клиенты используют один сборщик. `collector.js` читает квоту через `codex.js` и в одной транзакции пишет снимок в `quota_state` и историю через `record()`. Скилл вызывается явно.
+- Хуки (`hooks/run.sh prompt|agent`) вызывают `handleHook()` через закрытый Unix-сокет сервиса или отдельный запуск Node. Читают локальный снимок через `query()` без запуска Codex и сетевых запросов. `квота вкл` / `quota on` включают контроль дневного бюджета, `квота выкл` / `quota off` разрешают перерасход только в текущей сессии (`priority: true`). `квота статус` / `quota status` только показывают состояние.
 - `budgetAt()` в `store.js` считает бюджет сэмпла по общей истории (чистый расчёт — `budget.js`), `decision()` добавляет политику сессии: приоритет, блокировки, `canProceed`.
-- Вызов инструмента ждёт свежий снапшот дольше одного чтения Codex (`READ_TIMEOUT + 1_000` в `server.js`). Без свежих данных сервер и хуки отвечают одной формой `unavailable()`.
-- Инварианты: к Codex App Server уходят только `account/read` с `refreshToken: false` и `account/rateLimits/read`; идентификатор аккаунта — только `scope` = SHA-256(`<account_id>:<user_id>`); бывший владелец lease не перезаписывает запись преемника; устаревшие данные не дают разрешения.
+- При отсутствии свежих данных вызов инструмента может дождаться текущего чтения Codex. При сбое `unknown` даёт предупреждение, работа продолжается.
+- Инварианты: к Codex App Server уходят только `account/read` с `refreshToken: false` и `account/rateLimits/read`; идентификатор аккаунта — только `scope` = SHA-256(`<account_id>:<user_id>`); устаревшие данные отображаются только в команде статуса.
 
 ### Мост Chrome → MCP
 
@@ -73,7 +73,7 @@ node -e 'JSON.parse(require("node:fs").readFileSync("codex-meter-extension/manif
 ### Тесты
 
 - Расширение: CommonJS, `node:test` + `node:assert/strict`, новые тесты — в `.cjs`. Три старых `.test.js` — обычные скрипты с `assert` без `node:test`. `content.js` автоматически проверяется точечно: i18n-ключи (`tests/i18n.test.cjs`), селекторы окон квоты (`tests/quota-selection.test.js`) и `getPageLocale` (`tests/usage-page.test.cjs`); последние два вырезают блоки из исходника по точным якорям, так что переименование или перенос этих объявлений роняет suite. DOM-логика и `popup.js` — вручную в Chrome.
-- MCP: ESM, `node:test`. `collector.test.js` и `store.test.js` работают с реальным `store.js` во временном `HOME`; сэмплы собираются через `normalizeUsage()` из `codex.js`, чтобы форма совпадала с боевой. `integration.test.js` запускает настоящие `server.js` и `hook.js` с фейковым исполняемым файлом `codex` и читает `hooks/hooks.json` и `.mcp.json` как fixtures: эти конфиги связаны assertions с поведением, меняются вместе с кодом.
+- MCP: ESM, `node:test`. `collector.test.js` и `store.test.js` работают с реальным `store.js` во временном `HOME`; сэмплы собираются через `normalizeUsage()` из `codex.js`, чтобы форма совпадала с боевой. `integration.test.js` запускает настоящие `server.js` и `hook.js` с фейковым исполняемым файлом `codex` и проверяет оба транспорта, а также команды из `hooks/hooks.json`.
 - Все тесты офлайновые и не используют реальный аккаунт.
 
 ## Релиз

@@ -1,27 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
-import { Client } from "@modelcontextprotocol/client";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { createCodexClient, READ_TIMEOUT } from "../codex.js";
 
 const root = join(import.meta.dirname, "..");
-const reset = Math.floor(Date.now() / 1000) + 4 * 86400;
 const scope = createHash("sha256").update("workspace:user").digest("hex");
 
 function fixture(t) {
+  const reset = Math.floor(Date.now() / 1000) + 4 * 86400;
   const HOME = mkdtempSync(join(tmpdir(), "quota-test-"));
   t.after(() => rmSync(HOME, { recursive: true, force: true }));
   const executable = join(HOME, "codex");
   writeFileSync(executable, `#!/usr/bin/env node
 const { appendFileSync, readFileSync, unlinkSync, existsSync } = require("node:fs");
-const { HOME } = process.env;
-let reading = process.env;
+const HOME = ${JSON.stringify(HOME)};
+let reading = existsSync(HOME + "/current") ? JSON.parse(readFileSync(HOME + "/current", "utf8")) : process.env;
 let held;
 // Consume one complete message per file, independent of file timestamp resolution.
 setInterval(() => {
@@ -45,6 +48,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   let result, after = "";
   if (method === "initialize") result = {};
   else if (method === "account/read" && params.refreshToken === false) {
+    if (reading.OFFLINE) {
+      console.log(JSON.stringify({id, error:{code:-32603, message:"Timed out hidden-account-value"}}));
+      return;
+    }
     const { SWITCH } = reading;
     result = { account: { type: "chatgpt" }, userId: reading.IDENTITY || "user" };
     if (SWITCH > 0) {
@@ -78,10 +85,40 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 
 async function connect(t, env) {
   const client = new Client({ name: "test", version: "1" });
-  const config = JSON.parse(readFileSync(join(root, ".mcp.json"))).mcpServers["codex-meter"];
-  await client.connect(new StdioClientTransport({ ...config, cwd: join(root, config.cwd), env }));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["server.js"], cwd: root, env }));
   t.after(() => client.close());
   return client;
+}
+
+async function service(t, env) {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  probe.close();
+  const url = new URL("http://127.0.0.1:" + port + "/mcp");
+  const headers = { Authorization: "Bearer " + randomBytes(32).toString("hex") };
+  const dir = join(env.HOME, ".codex-meter", "service");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "profile"), env.CODEX_HOME + "\n");
+  writeFileSync(join(dir, "service.json"), JSON.stringify({ port, codex: join(env.HOME, "codex"), env }));
+  writeFileSync(join(dir, "headers.json"), JSON.stringify(headers));
+  const launch = () => spawn(process.execPath, [join(root, "server.js"), "--http"], {
+    env: { HOME: env.HOME }, stdio: ["ignore", "ignore", "pipe"],
+  });
+  const daemon = launch();
+  t.after(async () => { if (daemon.kill()) await once(daemon, "exit"); });
+  const deadline = Date.now() + 20_000;
+  while (!await fetch(url).catch(() => null)) {
+    assert.ok(Date.now() < deadline && daemon.exitCode === null, "Meter did not start");
+    await wait(20);
+  }
+  async function connectClient() {
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
+    t.after(() => client.close());
+    return client;
+  }
+  return { connectClient, launch, url, headers };
 }
 
 // Only the fake App Server changes state. Neither hooks nor tool requests carry usage.
@@ -90,6 +127,8 @@ async function update(client, env, change) {
   const previous = (await usage()).structuredContent.observedAt;
   const staging = join(env.HOME, "staging");
   writeFileSync(staging, JSON.stringify({ ...env, ...change }));
+  // Reconnecting must not magically recover the simulated network or expired window.
+  writeFileSync(join(env.HOME, "current"), JSON.stringify({ ...env, ...change }));
   renameSync(staging, join(env.HOME, "next"));
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
@@ -133,7 +172,8 @@ function publish(env, message) {
 
 test("MCP advertises only reads and shares the same budget with concurrent hooks", async t => {
   const env = fixture(t);
-  const client = await connect(t, env);
+  const { connectClient } = await service(t, env);
+  const client = await connectClient();
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(t => t.name).sort(), ["get_budget", "get_usage", "get_usage_history"]);
   assert.ok(tools.every(t => t.annotations.readOnlyHint && !t.annotations.destructiveHint));
@@ -143,7 +183,7 @@ test("MCP advertises only reads and shares the same budget with concurrent hooks
   const depleted = { ...env, USED: "72" };
   await update(client, env, depleted);
   const [prompt, agent, second] = await Promise.all([
-    hook(depleted, "prompt"), hook(depleted, "agent"), connect(t, depleted),
+    hook(depleted, "prompt"), hook(depleted, "agent"), connectClient(),
   ]);
   assert.match(prompt.additionalContext, /paused/);
   assert.equal(agent.permissionDecision, "deny");
@@ -151,11 +191,11 @@ test("MCP advertises only reads and shares the same budget with concurrent hooks
   const { daily } = (await second.callTool({ name: "get_usage_history" })).structuredContent;
   assert.equal(daily[0].weeklyRemainingPercent, 28);
   if (daily[0].date === first.observedAt.slice(0, 10)) assert.equal(daily[0].observedSpentPoints, 12);
-  await update(client, env, { ...depleted, RESET: String(reset + 3) });
+  await update(client, env, { ...depleted, RESET: String(Number(env.RESET) + 3) });
   assert.equal((await hook(env, "agent")).permissionDecision, "deny");
   await update(client, env, { ...depleted, ACCOUNT: "other" });
   assert.equal(await hook(env, "agent"), "");
-  await update(client, env, { ...depleted, RESET: String(reset + 86400) });
+  await update(client, env, { ...depleted, RESET: String(Number(env.RESET) + 86400) });
   assert.equal(await hook(env, "agent"), "");
   const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
   assert.equal(calls.filter(method => method === "initialize").length, 1);
@@ -186,16 +226,19 @@ test("Chrome is optional. Only matching validated aggregates reach usage history
   assert.ok(!JSON.stringify(data).includes(scope));
 });
 
-test("expired data never authorizes delegation, even after a successful read", async t => {
+test("expired data warns without granting or denying a budget", async t => {
   const env = fixture(t);
   const current = await connect(t, env);
   assert.equal((await current.callTool({ name: "get_usage" })).structuredContent.windows.length, 1);
   const expired = { ...env, RESET: "1" };
   await update(current, env, expired);
   const result = await current.callTool({ name: "get_budget" });
-  assert.equal(result.isError, true);
+  assert.ok(!result.isError);
   assert.equal(result.structuredContent.state, "unknown");
-  assert.equal((await hook(expired, "agent")).permissionDecision, "deny");
+  assert.equal(result.structuredContent.canProceed, null);
+  assert.equal(result.structuredContent.reason, "invalid_reply");
+  assert.ok(result.structuredContent.retryAt);
+  assert.match((await hook(expired, "agent")).additionalContext, /Continue/);
   assert.match((await hook(expired, "prompt")).additionalContext, /unknown/);
 });
 
@@ -215,7 +258,7 @@ test("an account switch announced with the identity reply is read under the new 
   await client.callTool({ name: "get_usage" });
   const db = new DatabaseSync(join(env.HOME, ".codex-meter", "usage.sqlite"), { readOnly: true });
   t.after(() => db.close());
-  const { snapshot } = db.prepare("SELECT snapshot FROM live_quota").get();
+  const { snapshot } = db.prepare("SELECT snapshot FROM quota_state").get();
   assert.equal(JSON.parse(snapshot).scope, createHash("sha256").update("other:other").digest("hex"));
   const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
   assert.equal(calls.filter(method => method === "account/read").length, 2);
@@ -244,7 +287,7 @@ test("a quota update re-reads in the background and keeps the last reading avail
   }
 });
 
-test("delegation resumes only after the backend grants permission again", async t => {
+test("a confirmed account block denies delegation, an inconclusive reading warns", async t => {
   const env = fixture(t);
   const client = await connect(t, env);
   const decision = async ALLOWED => {
@@ -252,7 +295,7 @@ test("delegation resumes only after the backend grants permission again", async 
     return (await hook(env, "agent")).permissionDecision;
   };
   assert.equal(await decision("false"), "deny");
-  assert.equal(await decision(""), "deny");
+  assert.equal(await decision(""), undefined);
   assert.match((await hook({ ...env, ALLOWED: "" }, "prompt")).additionalContext, /permission_unverified/);
   await update(client, env, { ALLOWED: "true" });
   assert.equal(await hook(env, "agent"), "");
@@ -330,7 +373,7 @@ test("quota commands are standalone, local and scoped to the sending session", a
   db.prepare("INSERT INTO samples VALUES (?, ?, ?, ?)").run(account, Date.now() - 7_200_000, until, 40);
   // Every status state is named in the language of its command.
   for (const [change, ru, en] of [
-    [{ ALLOWED: "" }, "Доступность квоты не подтверждена", "Quota availability unconfirmed"],
+    [{ ALLOWED: "" }, "Работа без контроля бюджета", "Working without budget checks"],
     [{ USED: "65" }, "Расход опережает план", "Ahead of pace"],
     [{ USED: "100" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
     [{ ALLOWED: "false" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
@@ -390,31 +433,33 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.match(next.additionalContext, /daily overrun/);
   assert.equal(await hook(spent, "agent", a), "");
   assert.equal((await hook(spent, "agent", b)).permissionDecision, "deny");
-  // Session priority never overrides an exhausted account, a spent day or an unconfirmed permission.
+  // Session priority never overrides a confirmed account block.
   for (const [change, ru, en] of [
     [{ USED: "100" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
     [{ ALLOWED: "false" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
-    [{ ALLOWED: "" }, "Пауза по дневному бюджету", "Paused by daily budget"],
   ]) {
     await update(client, env, { ...spent, ...change });
     assert.equal((await hook(env, "agent", a)).permissionDecision, "deny");
     assert.equal(statusLine(await status(a)), "Статус — " + ru);
     assert.equal(statusLine(await status(a, "quota status")), "Status — " + en);
   }
+  await update(client, env, { ...spent, ALLOWED: "" });
+  assert.match((await hook(env, "agent", a)).additionalContext, /permission_unverified/);
+  assert.equal((await hook(env, "agent", b)).permissionDecision, "deny");
   await update(client, env, { ...spent, ACCOUNT: "other" });
   assert.equal((await check(meta("A"))).priority, false);
   await update(client, env, spent);
   await hook(spent, "prompt", { ...request, prompt: "объясни квота вкл" });
   assert.equal((await check(meta("A"))).priority, true);
   await update(client, env, { RESET: "1" });
-  assert.equal((await hook(env, "agent", a)).permissionDecision, "deny");
-  assert.deepEqual(await status(a), { decision: "block", reason: "Нет свежих данных о квоте." });
+  assert.match((await hook(env, "agent", a)).additionalContext, /Continue/);
+  assert.match((await status(a)).reason, /Неполные данные Codex/);
   const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "КВОТА ВКЛ" });
   assert.equal(off.reason, "Контроль дневной квоты включён для этой сессии.");
-  assert.equal((await hook(env, "prompt", { ...request, prompt: "quota status" })).reason, "No fresh quota data available.");
-  assert.deepEqual(await hook(env, "prompt", { ...request, prompt: "quota off" }), { decision: "block", reason: "Could not change quota control. Check your Codex connection and local storage." });
+  assert.match((await hook(env, "prompt", { ...request, prompt: "quota status" })).reason, /control — ON/);
+  assert.match((await hook(env, "prompt", { ...request, prompt: "quota off" })).reason, /Control unchanged/);
   await client.close();
-  writeFileSync(join(env.HOME, "next"), JSON.stringify(spent));
+  writeFileSync(join(env.HOME, "current"), JSON.stringify(spent));
   const resumed = await connect(t, env);
   const after = await resumed.callTool({ name: "get_budget", ...meta("A") });
   assert.equal(after.structuredContent.priority, false);
@@ -423,27 +468,90 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.equal((await resumed.callTool({ name: "get_budget", ...meta("A") })).structuredContent.priority, false);
 });
 
-test("ten MCP sessions share one App Server and take over after the owner exits", async t => {
+test("ten HTTP clients share one Meter and App Server, including after the first client disconnects", async t => {
   const env = fixture(t);
-  const event = { session_id: "A" };
-  assert.match((await hook(env, "prompt", event)).additionalContext, /unknown/);
-  assert.equal((await hook(env, "agent", event)).permissionDecision, "deny");
-  // Priority needs a shared reading. An attempt without one stores nothing.
-  const enable = { ...event, hook_event_name: "UserPromptSubmit", prompt: "квота выкл" };
-  assert.deepEqual(await hook(env, "prompt", enable), { decision: "block", reason: "Не удалось изменить контроль квоты. Проверьте подключение к Codex и локальное хранилище." });
-  const owner = await connect(t, env);
+  const event = { session_id: "A", hook_event_name: "UserPromptSubmit" };
+  const prompt = (prompt) => hook(env, "prompt", { ...event, prompt });
+  const initial = await prompt("hello");
+  assert.match(initial.additionalContext, /unknown/);
+  assert.doesNotMatch(initial.additionalContext, /codex-quota|Pause/);
+  assert.match((await hook(env, "agent", event)).additionalContext, /Continue/);
+  assert.match((await prompt("квота выкл")).reason, /Контроль не изменён/);
+  assert.match((await prompt("квота статус")).reason, /Пока нет измерений/);
+  const { connectClient, launch, url, headers } = await service(t, env);
+  assert.equal((await fetch(url)).status, 401);
+  const extraStdio = spawn(process.execPath, [join(root, "server.js")], { env, stdio: "ignore" });
+  assert.notEqual((await once(extraStdio, "exit"))[0], 0);
+  assert.equal((await fetch(url, { headers: { Authorization: "Bearer " + "X".repeat(64) } })).status, 401);
+  assert.equal((await fetch(url, { headers: { ...headers, Origin: "https://example.com" } })).status, 403);
+  const { request } = await import("node:http");
+  const wrongHost = request(url, { headers: { ...headers, Host: "example.com" } });
+  wrongHost.end();
+  const [rejected] = await once(wrongHost, "response");
+  rejected.resume();
+  assert.equal(rejected.statusCode, 403);
+  const clients = await Promise.all(Array.from({ length: 10 }, connectClient));
   const read = async client => (await client.callTool({ name: "get_usage" })).structuredContent;
-  const first = await read(owner);
-  assert.ok(first.observedAt);
-  assert.equal((await owner.callTool({ name: "get_budget", _meta: { sessionId: "A" } })).structuredContent.priority, false);
-  const clients = await Promise.all(Array.from({ length: 9 }, () => connect(t, env)));
   const snapshots = await Promise.all(clients.map(read));
+  const [first] = snapshots;
+  assert.ok(first.observedAt);
   assert.ok(snapshots.every(row => row.observedAt === first.observedAt));
   assert.equal(await hook(env, "agent", event), "");
-  const calls = () => readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
-  assert.deepEqual(calls(), ["initialize", "initialized", "account/read", "account/rateLimits/read"]);
-  await owner.close();
-  const next = await read(clients[0]);
-  assert.ok(next.observedAt > first.observedAt);
-  assert.equal(calls().filter(method => method === "initialize").length, 2);
+  await prompt("quota off");
+  const check = async (client, sessionId) =>
+    (await client.callTool({ name: "get_budget", _meta: { sessionId } })).structuredContent.priority;
+  assert.equal(await check(clients[0], "A"), true);
+  assert.equal(await check(clients[1], "B"), false);
+  const other = { ...env, CODEX_HOME: join(env.HOME, "unrelated-profile") };
+  const outside = await hook(other, "prompt", { ...event, prompt: "quota status" });
+  assert.doesNotMatch(outside.reason, /Weekly remaining|control — OFF/);
+  if (process.platform === "darwin") {
+    // The local service can handle a hook without launching Node on the hook PATH.
+    const fast = await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", { ...event, prompt: "quota status" });
+    assert.match(fast.reason, /control — OFF/);
+  }
+  await clients[0].close();
+  assert.equal((await read(clients[1])).observedAt, first.observedAt);
+  const duplicate = launch();
+  assert.notEqual((await once(duplicate, "exit"))[0], 0);
+  assert.deepEqual(readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n"),
+    ["initialize", "initialized", "account/read", "account/rateLimits/read"]);
+  assert.equal((await read(clients[1])).observedAt, first.observedAt);
+});
+
+test("an account timeout reveals no RPC details and only status displays the last reading", async t => {
+  const env = fixture(t);
+  const client = await connect(t, env);
+  const failed = await update(client, env, { OFFLINE: "1", NOTE: "account/rateLimits/updated" });
+  assert.equal(failed.structuredContent.reason, "account_timeout");
+  assert.ok(failed.structuredContent.retryAt);
+  assert.equal(failed.structuredContent.canProceed, null);
+  assert.doesNotMatch(JSON.stringify(failed), /hidden-account-value/);
+  const status = prompt => hook(env, "prompt", { hook_event_name: "UserPromptSubmit", session_id: "A", prompt });
+  const [ru, en] = await Promise.all([status("квота статус"), status("quota status")]);
+  assert.match(ru.reason, /Остаток на неделю — 40%/);
+  assert.match(ru.reason, /Последние данные получены/);
+  assert.match(ru.reason, /проверке аккаунта/);
+  assert.match(ru.reason, /Повторное подключение/);
+  assert.match(en.reason, /Weekly remaining — 40%/);
+  assert.match(en.reason, /Last reading/);
+  assert.match(en.reason, /account check timed out/);
+  assert.match(en.reason, /Retry in/);
+  assert.doesNotMatch(ru.reason + en.reason, /hidden-account-value|Work allowed|Работа разрешена/);
+});
+
+test("a hung App Server is killed and the next read starts a new child", async t => {
+  const env = fixture(t);
+  const executable = join(env.HOME, "codex");
+  const fake = readFileSync(executable, "utf8");
+  writeFileSync(executable, "#!/usr/bin/env node\nsetInterval(() => {}, 60000);\n");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const client = createCodexClient(undefined, executable);
+  t.after(() => client.close());
+  const hung = client.read();
+  t.mock.timers.tick(READ_TIMEOUT);
+  await assert.rejects(hung, /start_timeout/);
+  writeFileSync(join(env.HOME, "current"), JSON.stringify(env));
+  writeFileSync(executable, fake);
+  assert.equal((await client.read()).usage.windows[0].remainingPercent, 40);
 });

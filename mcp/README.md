@@ -1,28 +1,37 @@
 # Codex Meter for agents
 
-The local MCP server reads your current Codex quota with Chrome closed. The optional Chrome bridge adds per-day and per-model token totals. The skill and two [Codex hooks](https://learn.chatgpt.com/docs/hooks) help pace expensive tasks across sessions.
+Codex Meter reads quota with Chrome closed. The local MCP service reports measurements. Trusted hooks handle commands and enforce confirmed limits. The optional `$codex-quota` skill explains usage only when explicitly requested.
 
-## Install the Codex plugin
+## macOS installation and updates
 
-Use Node.js 24 or later and a current Codex CLI signed in with ChatGPT. Run these commands from the repository root of a local checkout. Install the dependencies before adding the plugin so the local copy includes them.
+Use Node.js 24 or later and the Codex CLI signed in with ChatGPT. From the repository root, use a terminal with the desired `CODEX_HOME` and working proxy settings.
 
 ```sh
 npm ci --prefix mcp --omit=dev --ignore-scripts
 codex plugin marketplace add "$PWD"
 codex plugin add codex-meter@codex-meter-local
+node mcp/install.js
 ```
 
-Open a new Codex session. Review and trust the hook definitions in `/hooks` before relying on them. Check `/mcp` for `codex-meter`, then ask “Use $codex-quota to check today's budget before starting work.” Some clients display the skill as `$codex-meter:codex-quota`. The plugin does not change your account or start a model request to check usage.
+For an update, skip the marketplace registration and repeat the other steps from the updated checkout. The installer copies the runtime into `~/.codex-meter/service`, registers a per-user LaunchAgent and checks the local MCP handshake before changing the Codex connection. The agent starts at login and launchd restarts it after a crash. It continues reading while the user is logged in, including when all Codex clients are closed. No manual restart is needed at login.
 
-For an MCP client without plugin support, run `node /absolute/path/to/mcp/server.js` over stdio. For the tools alone in Codex, run `codex mcp add codex-meter -- node "$PWD/mcp/server.js"` after installing the dependencies. Unlike `.mcp.json`, this entry does not forward the profile directory, and Codex passes no `CODEX_HOME` to a stdio server by default. With separate work and personal profiles the server would then read the default account. Add `env_vars = ["CODEX_HOME"]` to `[mcp_servers.codex-meter]` in that profile's `config.toml`, or register one fixed profile with `codex mcp add codex-meter --env CODEX_HOME=/path/to/profile -- node "$PWD/mcp/server.js"`. Use one installation method to avoid duplicate registrations. Standalone MCP clients need their own policy for acting on the budget.
+The plugin supplies hooks and the explicit skill. One connection in the selected profile's `config.toml` points all clients at the same local [Streamable HTTP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) endpoint. Installation replaces the old Meter stdio entry in the profile and removes the matching checkout override. It preserves the checkout's plugin switch and never enables hook trust. Restart pre-upgrade clients once to release old stdio processes. Review the hooks in `/hooks` and verify the single connection in `/mcp`. Other clients must be able to reach the Mac's loopback interface and supply the same authorization header.
+
+The installer records the absolute Node and Codex paths, profile and HTTP(S), ALL and NO proxy variables (both cases). Keep `127.0.0.1` in the client's proxy exclusions. Rerun the installer when paths or proxy settings change. The service binds only to `127.0.0.1` on a port chosen once. It checks Host, Origin and a random bearer token. Private files `service.json` and `headers.json` have mode 0600. The latter is read with Codex's `http_headers_helper`. Never publish those files. One macOS service serves one explicitly selected profile. Installing over a different profile is refused.
+
+Check the service with `launchctl print gui/$(id -u)/io.github.axisrow.codex-meter`. To stop it and prevent future logins from starting it, boot it out with `launchctl bootout gui/$(id -u)/io.github.axisrow.codex-meter`, move its plist out of `~/Library/LaunchAgents` and remove the Meter connection from the profile. The history is separate from the service.
+
+### Standalone stdio
+
+For a standalone client on another platform run `node /absolute/path/to/mcp/server.js` with the same profile and proxy environment. The plugin does not auto-register stdio. Configure a single standalone client per profile. If using Codex, forward `CODEX_HOME` and proxy variables via `env_vars` in the MCP entry. A profile managed by the Mac service rejects an additional stdio launch.
 
 ## Shared quota readings
 
-The first connected MCP server for each Codex profile starts a single local Codex App Server. It reads the quota on startup, about once a minute while connected and on account or quota changes. Other sessions share the readings through SQLite. The collector renews its 15-second lease every five seconds. Another connected server can take over after a disconnect or an expired lease. Closing the last connection stops the collector.
+A single collector owns one [Codex App Server](https://learn.chatgpt.com/docs/app-server) connection. It reads on startup, about once a minute, at budget boundaries and on quota or account notifications. HTTP clients share the same in-flight read and the same SQLite history. No client elects a collector or renews a lease. Closing a client leaves the service running.
 
-Both hooks read the local snapshot. They never start Codex or make network requests. At startup, a hook can report `unknown` before the first reading. Call `get_budget` to wait for the collector before starting expensive work. A tool call can wait up to 26 seconds on a cold profile. Check `observedAt` for the measurement time. A quota update is read in the background while the last reading stays available; an account change or a lost connection withdraws it until the next reading. Hooks need a collector from this version: after upgrading from a version without one, they report `unknown` until a new MCP server has started.
+A read is bounded to 25 seconds. A failed or hung child is closed. Automatic retries wait 5, 15, 30 and then 60 seconds after failures. A successful read resets the delay. Only explicit MCP calls may wait for a read already in flight. Hooks never wait for the network. On macOS, the plugin passes hook input to the running Meter through private Unix sockets in the service directory, using the system `nc -U`. The process handles that input in memory. It never writes prompts to disk or forwards them over HTTP. With no matching service or on other platforms the hook runs locally with Node and reads SQLite directly.
 
-A failed refresh, an account change, an expired lease, a quota or budget boundary, or a reading at least 90 seconds old prevents new delegations until a fresh decision is available. When available, `lastReadingAgeSeconds` reports the age of the last reading after a failed refresh. Stale data never grants permission. Use the same `CODEX_HOME` for the MCP server and hooks.
+On failure, the budget reports `state: "unknown"`, `canProceed: null`, a sanitized reason (for example `account_timeout` or `quota_timeout`), `lastReadingAgeSeconds` and `retryAt` in UTC when available. Check the CLI path, sign-in or proxy settings according to the reason. The status command can display the previous reading with its age across failures and restarts. A change of account withdraws the previous snapshot. Old numbers never decide a new budget. A sample is stale at 90 seconds, after the end of a quota window or at a budget boundary.
 
 ## Tools and decisions
 
@@ -39,7 +48,7 @@ Daily spend covers the interval between the first and last observation that day.
 - `normal` keeps work within the measured allowance.
 - `caution` asks the agent to prioritize and cut optional parallel work.
 - `paused` applies when the daily allowance is spent, a real quota window is exhausted or Codex reports a block.
-- `unknown` applies when fresh weekly data cannot be verified or Codex has not confirmed usage permission. Check sign-in, connectivity and storage.
+- `unknown` applies when fresh weekly data cannot be verified or Codex has not confirmed usage permission. Warn and continue without a budget check. This is not a confirmed account block.
 
 `UserPromptSubmit` adds guidance without blocking questions. `PreToolUse` denies new agent launches and follow-ups when `canProceed` is false. Active work can still consume quota. Hooks cannot interrupt every model request, reserve spending for concurrent agents or enforce a service-wide cap. They require a client with trusted hooks.
 
@@ -53,9 +62,11 @@ Send one standalone message in the chat you want to check or change. Commands ar
 | `quota off` | `квота выкл` | Allow daily overrun for this account and session until re-enabled. Requires a fresh reading. |
 | `quota status` | `квота статус` | Show the current setting, weekly balance, daily budget, spend, remainder, decision and next budget period in local time. No changes. |
 
-The trusted prompt hook handles commands locally and replies in the command language without sending the message to a model. These commands do not change Fast Mode, account limits or billing. Ordinary messages and quoted examples leave the setting unchanged. Resuming the same chat preserves its setting. The previous priority commands are retired.
+The trusted prompt hook consumes commands locally. Codex may label the response “Blocked by hook” because the command does not start a model turn. These commands do not change Fast Mode, account limits or billing. Ordinary messages and quoted examples leave the setting unchanged. Resuming the same chat preserves its setting. The previous priority commands are retired.
 
-The storage and MCP fields are unchanged. `priority: true` means daily quota control is **off**. `overBudget` and `canProceed` still report spending and permission independently. Call `get_budget` without arguments. Codex CLI sends `sessionId` in request metadata. MCP cannot select another session via arguments or change the setting. If the client omits the session ID, `priority` is null. When `canProceed` is also null, follow the current turn's hook decision or respect the daily budget if no hook ran. Missing permission, stale data and exhausted account limits still block heavy work and delegation.
+`priority: true` means daily quota control is **off**. A confirmed account limit still pauses work. Only a fresh account reading can bind a new exception to a session. If the account is unavailable, the switch stays unchanged and the outage itself does not block work.
+
+Call `get_budget` without arguments. Only the Codex `sessionId` request metadata selects the session. MCP cannot change it. With no session ID, `priority` is null. For a confirmed spent budget with no session ID, follow the current prompt hook or respect the budget by default. For `unknown`, the hook warns without denying delegation. A `canProceed` value of null never means that Codex confirmed available usage.
 
 ## Optional Chrome history
 
@@ -67,7 +78,7 @@ The Chrome report contains daily token totals and separate model totals over the
 
 ## Data boundary
 
-The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores a short-lived collector lease and the latest reading per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. It uses write-ahead logging, so `usage.sqlite-wal` and `usage.sqlite-shm` sit beside it and hold the same data between checkpoints. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
+The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores the latest reading and refresh status per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. It uses write-ahead logging, so `usage.sqlite-wal` and `usage.sqlite-shm` sit beside it and hold the same data between checkpoints. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
 
 ## Verify locally
 
