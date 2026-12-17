@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeUsage } from "../codex.js";
-import { decision, open, query, record } from "../store.js";
+import { decision, open, profileKey, query, record, setPriority } from "../store.js";
 
 const hour = 3_600_000, day = 24 * hour;
 
@@ -74,4 +74,37 @@ test("hooks keep reading while a writer holds the database", t => {
   } finally {
     reader.close();
   }
+});
+
+test("priority needs a live shared reading, while disabling works without one", t => {
+  const db = store(t);
+  const toggles = () => db.prepare("SELECT count(*) AS n FROM session_priority").get().n;
+  assert.throws(() => setPriority("session", true), /Fresh account unavailable/);
+  const sample = normalizeUsage("user", {
+    accountId: "workspace", ordinaryUsageAllowed: true,
+    rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 604800 } },
+  }, Date.now());
+  // A reading whose collector gave up its lease does not count.
+  db.prepare("INSERT INTO live_quota VALUES (?, ?, ?, 'ready', ?)").run(profileKey(), "owner", Date.now() - 1, JSON.stringify(sample));
+  assert.throws(() => setPriority("session", true), /Fresh account unavailable/);
+  assert.equal(toggles(), 0);
+  setPriority("session", false);
+  db.prepare("UPDATE live_quota SET lease_until=?").run(Date.now() + 10_000);
+  setPriority("session", true);
+  assert.equal(toggles(), 1);
+});
+
+test("a weekly reset reported later than the day's first reading does not end the budget early", t => {
+  const db = store(t);
+  const origin = Date.now();
+  const reading = (at, resetsAt) => normalizeUsage("user", {
+    accountId: "workspace", ordinaryUsageAllowed: true,
+    rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt } },
+  }, at);
+  const first = Math.floor(origin / 1000) + 600;
+  record(db, reading(origin, first));
+  const now = first * 1000 + 5_000;
+  const later = reading(now - 15_000, first + 40);
+  db.prepare("INSERT INTO live_quota VALUES (?, ?, ?, 'ready', ?)").run(profileKey(), "owner", now + 10_000, JSON.stringify(later));
+  assert.equal(query(db, "get_budget", "session", now).budgetUntil, new Date((first + 40) * 1000).toISOString());
 });

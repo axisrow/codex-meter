@@ -14,7 +14,8 @@ export function budget(usage, observations) {
   // All sessions share the first measurement of each 24-hour interval.
   const start = observations[0].at + Math.floor((now - observations[0].at) / DAY) * DAY;
   const base = observations.find(row => row.at >= start);
-  const end = Math.min(start + DAY, base.until);
+  // The latest reading knows the window's end better than the day's first observation does.
+  const end = Math.min(start + DAY, reset);
   const allowance = round(base.remaining * (end - base.at) / (base.until - base.at));
   // A delayed reading from another session must not reopen an exhausted budget.
   const low = observations.reduce((min, row) =>

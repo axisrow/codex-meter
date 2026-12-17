@@ -94,3 +94,23 @@ test("a 90-second-old sample, expired window or changed profile cannot grant pri
     stop();
   }
 });
+
+test("a quota update keeps the last reading while an account change withdraws it", async t => {
+  const db = fixture(t);
+  let invalidate;
+  let reads = 0;
+  const stop = startCollector(db, callback => {
+    invalidate = callback;
+    // The first read lands at once; the next one stays pending.
+    return { read: () => ++reads === 1 ? Promise.resolve(sample(Date.now())) : new Promise(() => {}), close() {} };
+  });
+  await new Promise(setImmediate);
+  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  invalidate(false);
+  await new Promise(setImmediate);
+  assert.equal(reads, 2);
+  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  invalidate(true);
+  assert.equal(query(db, "get_budget", "a"), null);
+  stop();
+});

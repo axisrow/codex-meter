@@ -15,10 +15,12 @@ export function startCollector(db, connect = createCodexClient) {
   let pending = false;
   let due = 0;
 
-  const codex = connect(() => {
+  // An account change or a lost connection withdraws the last reading. A quota update only asks
+  // for an earlier refresh; the reading stays valid until the next one arrives.
+  const codex = connect(withdraw => {
     if (active && !closed) {
       due = 0;
-      mark("loading");
+      if (withdraw) mark("loading");
       if (!pending) setImmediate(tick);
     }
   });
