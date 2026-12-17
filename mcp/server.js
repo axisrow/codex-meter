@@ -1,33 +1,54 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { readUsage } from "./codex.js";
-import { measure } from "./store.js";
+import { setTimeout as wait } from "node:timers/promises";
+import { startCollector } from "./collector.js";
+import { open, query, unavailable } from "./store.js";
 
 const server = new McpServer({ name: "codex-meter", version: "0.1.0" });
 const tools = {
-  get_usage: "Read live Codex quota windows, remaining percentages and scheduled UTC reset times.",
+  get_usage: "Read the latest Codex quota windows, remaining percentages and scheduled UTC reset times. Check observedAt for the sample time.",
   get_usage_history: "Observed changes in weekly quota per UTC day and window over 45 days. Optional Chrome daily and per-model totals have their own snapshot time.",
   get_budget: "Check the shared 24-hour allowance, spend and pace in percentage points before expensive work. A null forecast means no early exhaustion predicted or insufficient data. Use canProceed for the current session; null means the client did not identify it and the session's hook decides. Takes no arguments.",
 };
 
-let pending;
+const db = open();
+let stop;
+let closed = false;
+server.server.onclose = () => {
+  closed = true;
+  stop?.();
+  db.close();
+};
+
+// Only explicit tool calls can wait for a cold profile. Hooks never wait for the network.
+async function read(name, sessionId) {
+  const deadline = performance.now() + 26_000;
+  while (!closed) {
+    const data = query(db, name, sessionId);
+    if (data) return data;
+    if (performance.now() >= deadline) break;
+    await wait(100);
+  }
+  throw new Error("Quota unavailable");
+}
+
 for (const [name, description] of Object.entries(tools)) {
   server.registerTool(name, {
     description,
     annotations: { readOnlyHint: true, destructiveHint: false },
   }, async ctx => {
     try {
-      pending ??= readUsage().finally(() => { pending = undefined; });
       // Codex CLI names the calling session in request metadata (with_mcp_tool_call_ids_meta in
       // codex-rs/core/src/mcp_tool_call.rs). Tool arguments never select it.
       const sessionId = ctx.mcpReq._meta?.sessionId;
-      const data = measure(await pending, name, typeof sessionId === "string" && sessionId ? { session_id: sessionId } : undefined);
+      const data = await read(name, typeof sessionId === "string" ? sessionId : undefined);
       return { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data };
-    } catch {
-      const data = { state: "unknown", canProceed: false, priority: false, overBudget: null, reason: "Fresh account quota unavailable. Check Codex sign-in, connectivity and local storage before heavy work." };
+    } catch (error) {
+      const data = unavailable(error);
       return { isError: true, content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data };
     }
   });
 }
 
 await server.connect(new StdioServerTransport());
+if (!closed) stop = startCollector(db);

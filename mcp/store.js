@@ -1,15 +1,21 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { budget } from "./budget.js";
 
-function open() {
+export function open({ readOnly = false } = {}) {
   const dir = join(homedir(), ".codex-meter");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(dir, "usage.sqlite"));
+  if (!readOnly) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(dir, "usage.sqlite"), { readOnly });
+  if (readOnly) {
+    db.exec("PRAGMA busy_timeout=20");
+    return db;
+  }
   db.exec("PRAGMA busy_timeout=2000");
   db.exec(
+    "CREATE TABLE IF NOT EXISTS live_quota (profile TEXT PRIMARY KEY, owner TEXT, lease_until INTEGER, status TEXT, snapshot TEXT);" +
     "CREATE TABLE IF NOT EXISTS samples (scope TEXT, at INTEGER, until INTEGER, remaining REAL, PRIMARY KEY(scope, at));" +
     "CREATE TABLE IF NOT EXISTS browser (scope TEXT PRIMARY KEY, at INTEGER, report TEXT);" +
     "CREATE TABLE IF NOT EXISTS session_priority (session TEXT PRIMARY KEY, scope TEXT NOT NULL);" +
@@ -54,73 +60,101 @@ function history(db, scope, at) {
   return { daily: daily.reverse(), browser: row ? JSON.parse(row.report) : null };
 }
 
-// This writer is used only by the local lifecycle hooks, never by an MCP request.
-export function setPriority(sessionId, scope) {
-  if (!sessionId) return;
-  const db = open();
-  try {
-    if (scope) {
-      db.prepare("INSERT OR REPLACE INTO session_priority VALUES (?, ?)").run(sessionId, scope);
-    } else {
-      db.prepare("DELETE FROM session_priority WHERE session=?").run(sessionId);
-    }
-  } finally {
-    db.close();
+export function profileKey() {
+  const profile = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
+  return createHash("sha256").update(profile).digest("hex");
+}
+
+// Called inside the collector's transaction, after verifying lease ownership.
+export function record(db, { scope, usage }) {
+  const at = Date.parse(usage.observedAt);
+  const weekly = usage.windows.find(w => w.minutes === 10080);
+  if (weekly) {
+    db.prepare("INSERT OR IGNORE INTO samples VALUES (?, ?, ?, ?)")
+      .run(scope, at, Date.parse(weekly.resetsAt), weekly.remainingPercent);
+  }
+  if (usage.allowed !== true || usage.windows.some(w => w.remainingPercent === 0)) {
+    db.prepare("INSERT OR IGNORE INTO blocks VALUES (?, ?)").run(scope, at);
   }
 }
 
-export function measure({ scope, usage }, tool, session) {
-  const db = open();
+export function decision(db, { scope, usage }, sessionId, now = Date.now()) {
   const at = Date.parse(usage.observedAt);
   const weekly = usage.windows.find(w => w.minutes === 10080);
-  const until = weekly && Date.parse(weekly.resetsAt);
+  // Keep newer evidence, even when a delayed sample is processed out of order.
+  const rows = weekly ? db.prepare(
+    "SELECT at, until, remaining FROM samples WHERE scope=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
+  ).all(scope, at, Date.parse(weekly.resetsAt)) : [];
+  const result = budget(usage, rows);
+  const priority = sessionId ? Boolean(db.prepare(
+    "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
+  ).get(sessionId, scope)) : null;
+  const blockedSince = db.prepare("SELECT 1 FROM blocks WHERE scope=? AND at>? LIMIT 1").get(scope, at);
+  result.priority = priority;
+  result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
+  result.canProceed = false;
+  if (usage.allowed === true && !blockedSince && now < Date.parse(result.budgetUntil) && fresh(usage, now)) {
+    // When the client omits the session ID the prompt hook decides the daily exception.
+    result.canProceed = result.reason === "daily_budget" ? priority : result.state !== "paused";
+  }
+  return result;
+}
+
+function fresh(usage, now) {
+  const age = now - Date.parse(usage.observedAt);
+  return age >= 0 && age < 90_000 && usage.windows.every(w => now < Date.parse(w.resetsAt));
+}
+
+function current(db, now) {
+  const row = db.prepare("SELECT status, lease_until, snapshot FROM live_quota WHERE profile=?").get(profileKey());
+  if (!row || row.lease_until <= now || row.status === "loading") return null;
+  const sample = JSON.parse(row.snapshot);
+  if (row.status !== "ready") {
+    const observedAt = sample?.usage.observedAt;
+    const error = new Error("Quota refresh failed");
+    if (observedAt) error.lastReadingAgeSeconds = Math.max(0, Math.floor((now - Date.parse(observedAt)) / 1000));
+    throw error;
+  }
+  return fresh(sample.usage, now) ? sample : null;
+}
+
+export function unavailable(error) {
+  return {
+    state: "unknown", canProceed: false, priority: null, overBudget: null,
+    reason: "No fresh local quota. Check get_budget before heavy work.",
+    lastReadingAgeSeconds: error?.lastReadingAgeSeconds ?? null,
+  };
+}
+
+export function query(db, tool, sessionId, now = Date.now()) {
+  db.exec("BEGIN");
   try {
-    // Serialize the observation and the baseline read across MCP servers and hooks.
+    const sample = current(db, now);
+    if (!sample) return null;
+    if (tool === "get_usage") return sample.usage;
+    if (tool === "get_usage_history") return history(db, sample.scope, Date.parse(sample.usage.observedAt));
+    const result = decision(db, sample, sessionId, now);
+    if (result.budgetUntil && now >= Date.parse(result.budgetUntil)) return null;
+    return result;
+  } finally {
+    db.exec("COMMIT");
+  }
+}
+
+// Only the user's local prompt hook can change a session's preference.
+export function setPriority(sessionId, enabled) {
+  if (!sessionId) throw new Error("Missing session");
+  const db = open();
+  try {
     db.exec("BEGIN IMMEDIATE");
-    if (weekly) {
-      db.prepare("INSERT OR IGNORE INTO samples VALUES (?, ?, ?, ?)").run(scope, at, until, weekly.remainingPercent);
-    }
-    // The weekly balance alone cannot show a short-window limit or a missing permission.
-    if (usage.allowed !== true || usage.windows.some(w => w.remainingPercent === 0)) {
-      db.prepare("INSERT OR IGNORE INTO blocks VALUES (?, ?)").run(scope, at);
-    }
-    let result = usage;
-    if (tool === "get_budget") {
-      // The service sometimes reports the same reset a few seconds apart. Rows newer than this
-      // reading stay included, so one processed late cannot reopen the budget they closed.
-      const rows = weekly ? db.prepare(
-        "SELECT at, until, remaining FROM samples WHERE scope=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
-      ).all(scope, at, until) : [];
-      const known = Boolean(session?.session_id);
-      const priority = known && Boolean(db.prepare(
-        "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
-      ).get(session.session_id, scope));
-      // A reading older than a blocked or unverified observation is superseded. Newer samples that
-      // are allowed and above zero already tighten the remainder through the lowest balance.
-      const blockedSince = Boolean(db.prepare(
-        "SELECT 1 FROM blocks WHERE scope=? AND at>? LIMIT 1"
-      ).get(scope, at));
-      result = budget(usage, rows);
-      const now = Date.now();
-      const fresh = at <= now && now - at < 90_000 && now < Date.parse(result.budgetUntil) &&
-        usage.windows.every(w => now < Date.parse(w.resetsAt));
-      // null marks a session the caller did not name: the tool cannot tell whether it has priority.
-      result.priority = known ? priority : null;
-      result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
-      result.canProceed = false;
-      if (fresh && usage.allowed === true && !blockedSince) {
-        if (result.state !== "paused" || (priority && result.reason === "daily_budget")) {
-          result.canProceed = true;
-        } else if (!known && result.reason === "daily_budget") {
-          // The daily decision for an unnamed session belongs to this turn's hook, which knows it.
-          result.canProceed = null;
-        }
-      }
-    } else if (tool === "get_usage_history") {
-      result = history(db, scope, at);
+    if (enabled) {
+      const sample = current(db, Date.now());
+      if (!sample) throw new Error("Fresh account unavailable");
+      db.prepare("INSERT OR REPLACE INTO session_priority VALUES (?, ?)").run(sessionId, sample.scope);
+    } else {
+      db.prepare("DELETE FROM session_priority WHERE session=?").run(sessionId);
     }
     db.exec("COMMIT");
-    return result;
   } finally {
     db.close();
   }

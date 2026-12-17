@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeUsage } from "../codex.js";
-import { measure, setPriority } from "../store.js";
+import { decision, open, record } from "../store.js";
 
 const hour = 3_600_000, day = 24 * hour;
 
@@ -16,13 +16,19 @@ test("a delayed reading uses the newer evidence and never reopens a spent budget
   process.env.HOME = HOME;
   t.after(() => { process.env.HOME = previous; rmSync(HOME, { recursive: true, force: true }); });
   const origin = Date.now() - 3 * hour;
-  const check = (at, remaining, session, limits = {}) => measure(normalizeUsage("user", {
-    accountId: limits.account ?? "workspace", ordinaryUsageAllowed: "allowed" in limits ? limits.allowed : true,
-    rateLimits: {
-      primary: { usedPercent: 100 - remaining, windowDurationMins: 10080, resetsAt: Math.floor((origin + 4 * day) / 1000) },
-      ...limits.windows,
-    },
-  }, at), "get_budget", session);
+  const db = open();
+  t.after(() => db.close());
+  const check = (at, remaining, session, limits = {}) => {
+    const sample = normalizeUsage("user", {
+      accountId: limits.account ?? "workspace", ordinaryUsageAllowed: "allowed" in limits ? limits.allowed : true,
+      rateLimits: {
+        primary: { usedPercent: 100 - remaining, windowDurationMins: 10080, resetsAt: Math.floor((origin + 4 * day) / 1000) },
+        ...limits.windows,
+      },
+    }, at);
+    record(db, sample);
+    return decision(db, sample, session?.session_id);
+  };
   assert.equal(check(origin, 40).allowancePoints, 10);
   assert.equal(check(origin + 2 * hour, 29).state, "paused");
   const delayed = check(origin + hour, 35);
@@ -32,7 +38,7 @@ test("a delayed reading uses the newer evidence and never reopens a spent budget
   // Priority follows the newest evidence and never a late reading.
   const session = { session_id: "priority" };
   const now = Date.now();
-  setPriority("priority", createHash("sha256").update("workspace:user").digest("hex"));
+  db.prepare("INSERT INTO session_priority VALUES (?, ?)").run("priority", createHash("sha256").update("workspace:user").digest("hex"));
   // A session the caller did not name leaves the daily decision to the hook that knows it.
   assert.equal(check(now - 45_000, 30).canProceed, null);
   assert.equal(check(now - 40_000, 30, session).canProceed, true);
