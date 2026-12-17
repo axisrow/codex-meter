@@ -116,6 +116,11 @@ async function hook(env, kind, event = {}) {
   return result.hookSpecificOutput ?? result;
 }
 
+// The status line of a quota status reply, in the language of the command.
+function statusLine(reply) {
+  return reply.reason.split("\n").find(line => /^(?:Статус|Status) — /.test(line));
+}
+
 function publish(env, message) {
   const body = Buffer.from(JSON.stringify(message));
   const size = Buffer.alloc(4);
@@ -270,12 +275,17 @@ test("quota commands are standalone, local and scoped to the sending session", a
   assert.match(initial.reason, /Потрачено — 0 п. п./);
   assert.match(initial.reason, /Остаток бюджета — 10 п. п./);
   assert.match(initial.reason, /Следующий период — /);
+  assert.equal(statusLine(initial), "Статус — Работа разрешена");
   assert.deepEqual(await send("  QUOTA  OFF "), { decision: "block", reason: "Daily quota control is off for this session." });
   const status = await send("quota status");
   assert.equal(status.decision, "block");
   assert.match(status.reason, /Daily quota control — OFF/);
   assert.match(status.reason, /Weekly remaining — 40%/);
+  assert.match(status.reason, /Daily budget — 10 pp/);
+  assert.match(status.reason, /Spent — 0 pp/);
+  assert.match(status.reason, /Budget remaining — 10 pp/);
   assert.match(status.reason, /Next budget period — /);
+  assert.equal(statusLine(status), "Status — Work allowed");
   assert.match((await send("quota status", { session_id: "B" })).reason, /control — ON/);
   for (const prompt of ["explain quota on", "quota on please", "quota вкл", "квота status",
     "priority on", "priority off", "приоритет вкл", "приоритет выкл"]) {
@@ -284,11 +294,56 @@ test("quota commands are standalone, local and scoped to the sending session", a
   await send("quota on", { agent_id: "subagent" });
   assert.equal(await priority("A"), true);
   assert.equal(await priority("B"), false);
+  assert.match((await send("продолжай")).additionalContext, /Daily quota control is off for this session\. Usage still counts\./);
   await send("квота вкл");
   assert.equal(await priority("A"), false);
   await send("квота выкл");
+  // Without a session no command acts. The reply names the problem and the stored rows stay as they were.
+  const stored = () => {
+    const db = new DatabaseSync(join(env.HOME, ".codex-meter", "usage.sqlite"), { readOnly: true });
+    try { return db.prepare("SELECT session, scope FROM session_priority ORDER BY session").all(); }
+    finally { db.close(); }
+  };
+  const rows = stored();
+  assert.deepEqual(rows.map(row => row.session), ["A"]);
+  for (const [prompt, reason] of [
+    ["квота выкл", "Не удалось определить сессию."], ["квота вкл", "Не удалось определить сессию."],
+    ["квота статус", "Не удалось определить сессию."], ["quota status", "Could not identify the session."],
+    ["quota on", "Could not identify the session."], ["quota off", "Could not identify the session."],
+  ]) {
+    assert.deepEqual(await send(prompt, { session_id: "" }), { decision: "block", reason });
+    assert.deepEqual(await send(prompt, { session_id: undefined }), { decision: "block", reason });
+  }
+  assert.deepEqual(stored(), rows);
+  assert.equal(await priority("A"), true);
+  assert.equal(await priority("B"), false);
   assert.deepEqual(await send("quota on"), { decision: "block", reason: "Daily quota control is on for this session." });
   assert.equal(await priority("A"), false);
+  assert.deepEqual(await send("квота выкл", { session_id: "" }), { decision: "block", reason: "Не удалось определить сессию." });
+  assert.deepEqual(stored(), []);
+
+  // An older reading with more left is what makes the pace visible.
+  const db = new DatabaseSync(join(env.HOME, ".codex-meter", "usage.sqlite"));
+  t.after(() => db.close());
+  db.exec("PRAGMA busy_timeout=2000");
+  const { scope: account, until } = db.prepare("SELECT scope, until FROM samples ORDER BY at LIMIT 1").get();
+  db.prepare("INSERT INTO samples VALUES (?, ?, ?, ?)").run(account, Date.now() - 7_200_000, until, 40);
+  // Every status state is named in the language of its command.
+  for (const [change, ru, en] of [
+    [{ ALLOWED: "" }, "Доступность квоты не подтверждена", "Quota availability unconfirmed"],
+    [{ USED: "65" }, "Расход опережает план", "Ahead of pace"],
+    [{ USED: "100" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
+    [{ ALLOWED: "false" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
+    [{ USED: "75" }, "Пауза по дневному бюджету", "Paused by daily budget"],
+  ]) {
+    await update(client, env, change);
+    assert.equal(statusLine(await send("квота статус")), "Статус — " + ru);
+    assert.equal(statusLine(await send("quota status")), "Status — " + en);
+  }
+  await send("квота выкл");
+  assert.equal(statusLine(await send("квота статус")), "Статус — Бюджет исчерпан, перерасход разрешён");
+  assert.equal(statusLine(await send("quota status")), "Status — Budget spent, overrun allowed");
+  assert.match((await send("продолжай")).additionalContext, /Warn the user about the daily overrun\. Daily quota control is off for this session\. Usage still counts\./);
 });
 
 test("priority is an explicit per-session switch that survives ordinary turns", async t => {
@@ -312,7 +367,7 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.equal(active.overBudget, true);
   assert.equal(active.reason, "daily_budget");
   assert.equal(active.remainingPoints, 0);
-  const status = session => hook(env, "prompt", { ...request, ...session, prompt: "квота статус" });
+  const status = (session, prompt = "квота статус") => hook(env, "prompt", { ...request, ...session, prompt });
   assert.match((await status(a)).reason, /Бюджет исчерпан, перерасход разрешён/);
   assert.match((await status(b)).reason, /Пауза по дневному бюджету/);
   // The collector takes the first observation, shared by every session.
@@ -335,10 +390,16 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.match(next.additionalContext, /daily overrun/);
   assert.equal(await hook(spent, "agent", a), "");
   assert.equal((await hook(spent, "agent", b)).permissionDecision, "deny");
-  for (const change of [{ USED: "100" }, { ALLOWED: "false" }, { ALLOWED: "" }]) {
+  // Session priority never overrides an exhausted account, a spent day or an unconfirmed permission.
+  for (const [change, ru, en] of [
+    [{ USED: "100" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
+    [{ ALLOWED: "false" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
+    [{ ALLOWED: "" }, "Пауза по дневному бюджету", "Paused by daily budget"],
+  ]) {
     await update(client, env, { ...spent, ...change });
     assert.equal((await hook(env, "agent", a)).permissionDecision, "deny");
-    assert.doesNotMatch((await status(a)).reason, /перерасход разрешён/);
+    assert.equal(statusLine(await status(a)), "Статус — " + ru);
+    assert.equal(statusLine(await status(a, "quota status")), "Status — " + en);
   }
   await update(client, env, { ...spent, ACCOUNT: "other" });
   assert.equal((await check(meta("A"))).priority, false);
@@ -351,7 +412,7 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "КВОТА ВКЛ" });
   assert.equal(off.reason, "Контроль дневной квоты включён для этой сессии.");
   assert.equal((await hook(env, "prompt", { ...request, prompt: "quota status" })).reason, "No fresh quota data available.");
-  assert.match((await hook(env, "prompt", { ...request, prompt: "quota off" })).reason, /Could not change quota control/);
+  assert.deepEqual(await hook(env, "prompt", { ...request, prompt: "quota off" }), { decision: "block", reason: "Could not change quota control. Check your Codex connection and local storage." });
   await client.close();
   writeFileSync(join(env.HOME, "next"), JSON.stringify(spent));
   const resumed = await connect(t, env);

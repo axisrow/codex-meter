@@ -97,8 +97,8 @@ if (mode === "agent") {
     advice = "Pause expensive work and delegation. Brief answers and quota checks are OK. Tell the user why.";
   } else if (budget.priority) {
     advice = budget.overBudget
-      ? "Warn the user about the daily overrun. Session priority is enabled. Usage still counts."
-      : "Session priority is enabled. Usage still counts.";
+      ? "Warn the user about the daily overrun. Daily quota control is off for this session. Usage still counts."
+      : "Daily quota control is off for this session. Usage still counts.";
   } else if (budget.state === "caution") {
     advice = "Pace exceeds the sustainable rate. Prioritize essential work, limit context and parallelism.";
   }
