@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -18,11 +18,17 @@ function fixture(t) {
   t.after(() => rmSync(HOME, { recursive: true, force: true }));
   const executable = join(HOME, "codex");
   writeFileSync(executable, `#!/usr/bin/env node
-const { appendFileSync, readFileSync, watchFile, existsSync } = require("node:fs");
+const { appendFileSync, readFileSync, unlinkSync, existsSync } = require("node:fs");
 const { HOME } = process.env;
-watchFile(HOME + "/next", { interval: 20, persistent: false }, (now, before) => {
-  if (now.size && now.mtimeMs !== before.mtimeMs) console.log(JSON.stringify({method: "account/updated"}));
-});
+let reading = process.env;
+// Consume one complete message per notification, independent of file timestamp resolution.
+setInterval(() => {
+  const next = HOME + "/next";
+  if (!existsSync(next)) return;
+  reading = JSON.parse(readFileSync(next, "utf8"));
+  unlinkSync(next);
+  console.log(JSON.stringify({method: "account/updated"}));
+}, 20).unref();
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   appendFileSync(HOME + "/calls", method + "\\n");
@@ -31,8 +37,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "initialize") result = {};
   else if (method === "account/read" && params.refreshToken === false) result = { account: { type: "chatgpt" }, userId: "user" };
   else if (method === "account/rateLimits/read" && params.excludeResetCreditDetails === true) {
-    const { ACCOUNT, ALLOWED, USED, RESET } = existsSync(HOME + "/next")
-      ? JSON.parse(readFileSync(HOME + "/next")) : process.env;
+    const { ACCOUNT, ALLOWED, USED, RESET } = reading;
     result = { accountId: ACCOUNT, ordinaryUsageAllowed: ALLOWED === "" ? null : ALLOWED === "true", rateLimits: { primary: {
       usedPercent: Number(USED), windowDurationMins: 10080, resetsAt: Number(RESET)
     }}};
@@ -55,7 +60,9 @@ async function connect(t, env) {
 async function update(client, env, change) {
   const usage = () => client.callTool({ name: "get_usage" });
   const previous = (await usage()).structuredContent.observedAt;
-  writeFileSync(join(env.HOME, "next"), JSON.stringify({ ...env, ...change }));
+  const staging = join(env.HOME, "staging");
+  writeFileSync(staging, JSON.stringify({ ...env, ...change }));
+  renameSync(staging, join(env.HOME, "next"));
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     await wait(35);
