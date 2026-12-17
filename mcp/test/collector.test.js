@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { normalizeUsage } from "../codex.js";
 import { startCollector } from "../collector.js";
 import { open, query } from "../store.js";
 
@@ -20,12 +21,11 @@ function fixture(t) {
   return db;
 }
 
-function sample(now, seconds = 604800) {
-  return { scope: "a", usage: {
-    observedAt: new Date(now).toISOString(), allowed: true,
-    windows: [{ minutes: 10080, remainingPercent: 70, resetsAt: new Date(now + seconds * 1000).toISOString() }],
-  } };
-}
+// The same shape the collector receives from the Codex client.
+const sample = (now, seconds = 604800) => normalizeUsage("user", {
+  accountId: "workspace", ordinaryUsageAllowed: true,
+  rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor((now + seconds * 1000) / 1000) } },
+}, now);
 
 test("one collector renews every minute, fails closed and recovers without any agent request", async t => {
   const db = fixture(t);

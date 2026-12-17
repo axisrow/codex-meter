@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { setTimeout as wait } from "node:timers/promises";
 import { startCollector } from "./collector.js";
+import { READ_TIMEOUT } from "./codex.js";
 import { open, query, unavailable } from "./store.js";
 
 const server = new McpServer({ name: "codex-meter", version: "0.1.0" });
@@ -21,8 +22,9 @@ server.server.onclose = () => {
 };
 
 // Only explicit tool calls can wait for a cold profile. Hooks never wait for the network.
+// The wait outlasts one Codex read, so a cold profile still delivers its first sample.
 async function read(name, sessionId) {
-  const deadline = performance.now() + 26_000;
+  const deadline = performance.now() + READ_TIMEOUT + 1_000;
   while (!closed) {
     const data = query(db, name, sessionId);
     if (data) return data;

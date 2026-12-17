@@ -78,14 +78,20 @@ export function record(db, { scope, usage }) {
   }
 }
 
-export function decision(db, { scope, usage }, sessionId, now = Date.now()) {
-  const at = Date.parse(usage.observedAt);
+// The budget of a sample, from the observations that share its weekly window.
+export function budgetAt(db, { scope, usage }) {
   const weekly = usage.windows.find(w => w.minutes === 10080);
   // Keep newer evidence, even when a delayed sample is processed out of order.
   const rows = weekly ? db.prepare(
     "SELECT at, until, remaining FROM samples WHERE scope=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
-  ).all(scope, at, Date.parse(weekly.resetsAt)) : [];
-  const result = budget(usage, rows);
+  ).all(scope, Date.parse(usage.observedAt), Date.parse(weekly.resetsAt)) : [];
+  return budget(usage, rows);
+}
+
+export function decision(db, sample, sessionId, now = Date.now()) {
+  const { scope, usage } = sample;
+  const result = budgetAt(db, sample);
+  const at = Date.parse(usage.observedAt);
   const priority = sessionId ? Boolean(db.prepare(
     "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
   ).get(sessionId, scope)) : null;
@@ -93,7 +99,8 @@ export function decision(db, { scope, usage }, sessionId, now = Date.now()) {
   result.priority = priority;
   result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
   result.canProceed = false;
-  if (usage.allowed === true && !blockedSince && now < Date.parse(result.budgetUntil) && fresh(usage, now)) {
+  // query() only passes on a sample that current() has verified as fresh.
+  if (usage.allowed === true && !blockedSince && now < Date.parse(result.budgetUntil)) {
     // When the client omits the session ID the prompt hook decides the daily exception.
     result.canProceed = result.reason === "daily_budget" ? priority : result.state !== "paused";
   }

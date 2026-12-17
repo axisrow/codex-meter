@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createCodexClient } from "./codex.js";
-import { decision, profileKey, record } from "./store.js";
+import { budgetAt, profileKey, record } from "./store.js";
 
 const HEARTBEAT = 5_000;
 const LEASE = 3 * HEARTBEAT;
@@ -23,9 +23,13 @@ export function startCollector(db, connect = createCodexClient) {
     }
   });
 
+  // Only the current owner may change its record; a former owner leaves its successor alone.
+  const owned = (set, ...values) =>
+    db.prepare(`UPDATE live_quota SET ${set} WHERE profile=? AND owner=?`).run(...values, profile, id);
+
   function mark(status) {
     try {
-      db.prepare("UPDATE live_quota SET status=? WHERE profile=? AND owner=?").run(status, profile, id);
+      owned("status=?", status);
     } catch {
       // Stop extending the lease if we cannot invalidate a failed observation.
       active = false;
@@ -39,8 +43,7 @@ export function startCollector(db, connect = createCodexClient) {
     const future = now + 2 * LEASE;
     if (row && row.lease_until > now && row.lease_until <= future) {
       if (!active || row.owner !== id) return false;
-      return db.prepare("UPDATE live_quota SET lease_until=? WHERE profile=? AND owner=?")
-        .run(now + LEASE, profile, id).changes === 1;
+      return owned("lease_until=?", now + LEASE).changes === 1;
     }
     due = 0;
     return db.prepare(
@@ -63,7 +66,7 @@ export function startCollector(db, connect = createCodexClient) {
         ).run(JSON.stringify(sample), profile, id, Date.now());
         if (written.changes) {
           record(db, sample);
-          const { budgetUntil } = decision(db, sample);
+          const { budgetUntil } = budgetAt(db, sample);
           due = Math.min(now + REFRESH, budgetUntil ? Date.parse(budgetUntil) : Infinity,
             ...sample.usage.windows.map(w => Date.parse(w.resetsAt)));
         }
@@ -104,6 +107,6 @@ export function startCollector(db, connect = createCodexClient) {
     closed = true;
     clearInterval(timer);
     codex.close();
-    if (active) db.prepare("UPDATE live_quota SET lease_until=0 WHERE profile=? AND owner=?").run(profile, id);
+    if (active) owned("lease_until=0");
   };
 }

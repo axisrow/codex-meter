@@ -30,6 +30,6 @@ node --test tests/*.test.cjs tests/*.test.js
 find codex-meter-extension -name '*.js' -print0 | xargs -0 -n1 node --check
 ```
 
-42 项离线测试覆盖显式采集、账号隔离、不可变归档、迁移失败和导出保护等场景。也可以在仓库根目录运行 `npm test --prefix tests`。
+离线测试覆盖显式采集、账号隔离、不可变归档、迁移失败和导出保护等场景。也可以在仓库根目录运行 `npm test --prefix tests`。
 
 在独立 Chromium 配置中使用模拟数据复测了 MV3 服务工作线程、IndexedDB 持久化和去重、账号筛选、导入失败后的完整 JSON 导出，以及归档不可读时禁用导出。测试未访问真实账号。

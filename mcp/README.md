@@ -4,7 +4,7 @@ The local MCP server reads your current Codex quota with Chrome closed. The opti
 
 ## Install the Codex plugin
 
-Use Node.js 24 or later and a current Codex CLI signed in with ChatGPT. Run these commands from the repository root in a local checkout of the `feat/quota-mcp` branch. Install the dependencies before adding the plugin so the local copy includes them.
+Use Node.js 24 or later and a current Codex CLI signed in with ChatGPT. Run these commands from the repository root of a local checkout. Install the dependencies before adding the plugin so the local copy includes them.
 
 ```sh
 npm ci --prefix mcp --omit=dev --ignore-scripts

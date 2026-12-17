@@ -32,6 +32,9 @@ export function normalizeUsage(userId, response, now) {
   };
 }
 
+// The MCP server waits a little longer than this for a cold profile's first reading.
+export const READ_TIMEOUT = 25_000;
+
 // One read is in flight at a time. Notifications can also arrive between reads.
 export function createCodexClient(invalidate = () => {}) {
   let child;
@@ -69,13 +72,13 @@ export function createCodexClient(invalidate = () => {}) {
   function call(method, params) {
     const id = ++nextId;
     return new Promise((resolve, reject) => {
-      request = { id, method, resolve, reject };
+      request = { id, resolve, reject };
       child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
     });
   }
 
   async function read() {
-    const timer = setTimeout(() => close("Codex quota timeout"), 25_000);
+    const timer = setTimeout(() => close("Codex quota timeout"), READ_TIMEOUT);
     try {
       if (!child) {
         // The account reader should not load this project's own MCP configuration.
