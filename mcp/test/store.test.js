@@ -5,19 +5,23 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeUsage } from "../codex.js";
-import { decision, open, record } from "../store.js";
+import { decision, open, query, record } from "../store.js";
 
 const hour = 3_600_000, day = 24 * hour;
 
-test("a delayed reading uses the newer evidence and never reopens a spent budget", t => {
-  // The store lives under the OS home directory.
+// The store lives under the OS home directory.
+function store(t) {
   const HOME = mkdtempSync(join(tmpdir(), "quota-store-test-"));
   const previous = process.env.HOME;
   process.env.HOME = HOME;
-  t.after(() => { process.env.HOME = previous; rmSync(HOME, { recursive: true, force: true }); });
-  const origin = Date.now() - 3 * hour;
   const db = open();
-  t.after(() => db.close());
+  t.after(() => { process.env.HOME = previous; db.close(); rmSync(HOME, { recursive: true, force: true }); });
+  return db;
+}
+
+test("a delayed reading uses the newer evidence and never reopens a spent budget", t => {
+  const db = store(t);
+  const origin = Date.now() - 3 * hour;
   const check = (at, remaining, session, limits = {}) => {
     const sample = normalizeUsage("user", {
       accountId: limits.account ?? "workspace", ordinaryUsageAllowed: "allowed" in limits ? limits.allowed : true,
@@ -59,4 +63,15 @@ test("a delayed reading uses the newer evidence and never reopens a spent budget
   assert.equal(check(now - 40_000, 40, undefined, { account: "fresh" }).canProceed, true);
   assert.equal(check(now - 20_000, 40, undefined, { account: "fresh", allowed: false }).canProceed, false);
   assert.equal(check(now - 30_000, 40, undefined, { account: "fresh" }).canProceed, false);
+});
+
+test("hooks keep reading while a writer holds the database", t => {
+  const writer = store(t);
+  writer.exec("BEGIN EXCLUSIVE");
+  const reader = open({ readOnly: true });
+  try {
+    assert.equal(query(reader, "get_budget", "session"), null);
+  } finally {
+    reader.close();
+  }
 });

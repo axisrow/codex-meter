@@ -37,7 +37,12 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "initialize") result = {};
   else if (method === "account/read" && params.refreshToken === false) result = { account: { type: "chatgpt" }, userId: "user" };
   else if (method === "account/rateLimits/read" && params.excludeResetCreditDetails === true) {
-    const { ACCOUNT, ALLOWED, USED, RESET } = reading;
+    const { ACCOUNT, ALLOWED, USED, RESET, CHANGES } = reading;
+    // A change is announced before its own reply, so the reader sees the notification first.
+    if (CHANGES > 0) {
+      reading = { ...reading, CHANGES: CHANGES - 1 };
+      console.log(JSON.stringify({method: "account/updated"}));
+    }
     result = { accountId: ACCOUNT, ordinaryUsageAllowed: ALLOWED === "" ? null : ALLOWED === "true", rateLimits: { primary: {
       usedPercent: Number(USED), windowDurationMins: 10080, resetsAt: Number(RESET)
     }}};
@@ -164,6 +169,16 @@ test("expired data never authorizes delegation, even after a successful read", a
   assert.equal(result.structuredContent.state, "unknown");
   assert.equal((await hook(expired, "agent")).permissionDecision, "deny");
   assert.match((await hook(expired, "prompt")).additionalContext, /unknown/);
+});
+
+test("two account changes during one read are re-read on the same connection", async t => {
+  const env = fixture(t);
+  const client = await connect(t, { ...env, CHANGES: "2" });
+  assert.equal((await client.callTool({ name: "get_usage" })).structuredContent.allowed, true);
+  assert.equal(await hook(env, "agent"), "");
+  const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
+  assert.equal(calls.filter(method => method === "initialize").length, 1);
+  assert.equal(calls.filter(method => method === "account/rateLimits/read").length, 3);
 });
 
 test("delegation resumes only after the backend grants permission again", async t => {

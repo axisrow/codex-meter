@@ -14,6 +14,8 @@ export function open({ readOnly = false } = {}) {
     return db;
   }
   db.exec("PRAGMA busy_timeout=2000");
+  // Hooks read with a 20 ms budget while the collector writes. WAL keeps readers off the writer's lock.
+  db.exec("PRAGMA journal_mode=WAL");
   db.exec(
     "CREATE TABLE IF NOT EXISTS live_quota (profile TEXT PRIMARY KEY, owner TEXT, lease_until INTEGER, status TEXT, snapshot TEXT);" +
     "CREATE TABLE IF NOT EXISTS samples (scope TEXT, at INTEGER, until INTEGER, remaining REAL, PRIMARY KEY(scope, at));" +

@@ -66,7 +66,7 @@ The Chrome report contains daily token totals and separate model totals over the
 
 ## Data boundary
 
-The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores a short-lived collector lease and the latest reading per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
+The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores a short-lived collector lease and the latest reading per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. It uses write-ahead logging, so `usage.sqlite-wal` and `usage.sqlite-shm` sit beside it and hold the same data between checkpoints. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
 
 ## Verify locally
 

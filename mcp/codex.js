@@ -98,15 +98,15 @@ export function createCodexClient(invalidate = () => {}) {
         });
         proc.stdin.write('{"method":"initialized"}\n');
       }
-      // A late account notification can land between the identity and quota replies.
-      for (let attempt = 0; attempt < 2; attempt++) {
+      // Account notifications can land between the identity and quota replies. Read again until
+      // one whole read sees a stable account; the timeout above bounds the retries.
+      for (;;) {
         const account = await call("account/read", { refreshToken: false });
         if (account.account?.type !== "chatgpt" || !account.userId) throw new Error("Unidentified Codex account");
         const before = revision;
         const limits = await call("account/rateLimits/read", { excludeResetCreditDetails: true });
         if (before === revision) return normalizeUsage(account.userId, limits, Date.now());
       }
-      throw new Error("Account changed during quota read");
     } catch (error) {
       close();
       throw error;
