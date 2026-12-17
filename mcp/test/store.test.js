@@ -5,19 +5,23 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeUsage } from "../codex.js";
-import { decision, open, record } from "../store.js";
+import { decision, open, profileKey, query, record, setPriority } from "../store.js";
 
 const hour = 3_600_000, day = 24 * hour;
 
-test("a delayed reading uses the newer evidence and never reopens a spent budget", t => {
-  // The store lives under the OS home directory.
+// The store lives under the OS home directory.
+function store(t) {
   const HOME = mkdtempSync(join(tmpdir(), "quota-store-test-"));
   const previous = process.env.HOME;
   process.env.HOME = HOME;
-  t.after(() => { process.env.HOME = previous; rmSync(HOME, { recursive: true, force: true }); });
-  const origin = Date.now() - 3 * hour;
   const db = open();
-  t.after(() => db.close());
+  t.after(() => { process.env.HOME = previous; db.close(); rmSync(HOME, { recursive: true, force: true }); });
+  return db;
+}
+
+test("a delayed reading uses the newer evidence and never reopens a spent budget", t => {
+  const db = store(t);
+  const origin = Date.now() - 3 * hour;
   const check = (at, remaining, session, limits = {}) => {
     const sample = normalizeUsage("user", {
       accountId: limits.account ?? "workspace", ordinaryUsageAllowed: "allowed" in limits ? limits.allowed : true,
@@ -59,4 +63,48 @@ test("a delayed reading uses the newer evidence and never reopens a spent budget
   assert.equal(check(now - 40_000, 40, undefined, { account: "fresh" }).canProceed, true);
   assert.equal(check(now - 20_000, 40, undefined, { account: "fresh", allowed: false }).canProceed, false);
   assert.equal(check(now - 30_000, 40, undefined, { account: "fresh" }).canProceed, false);
+});
+
+test("hooks keep reading while a writer holds the database", t => {
+  const writer = store(t);
+  writer.exec("BEGIN EXCLUSIVE");
+  const reader = open({ readOnly: true });
+  try {
+    assert.equal(query(reader, "get_budget", "session"), null);
+  } finally {
+    reader.close();
+  }
+});
+
+test("priority needs a live shared reading, while disabling works without one", t => {
+  const db = store(t);
+  const toggles = () => db.prepare("SELECT count(*) AS n FROM session_priority").get().n;
+  assert.throws(() => setPriority("session", true), /Fresh account unavailable/);
+  const sample = normalizeUsage("user", {
+    accountId: "workspace", ordinaryUsageAllowed: true,
+    rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 604800 } },
+  }, Date.now());
+  // A reading whose collector gave up its lease does not count.
+  db.prepare("INSERT INTO live_quota VALUES (?, ?, ?, 'ready', ?)").run(profileKey(), "owner", Date.now() - 1, JSON.stringify(sample));
+  assert.throws(() => setPriority("session", true), /Fresh account unavailable/);
+  assert.equal(toggles(), 0);
+  setPriority("session", false);
+  db.prepare("UPDATE live_quota SET lease_until=?").run(Date.now() + 10_000);
+  setPriority("session", true);
+  assert.equal(toggles(), 1);
+});
+
+test("a weekly reset reported later than the day's first reading does not end the budget early", t => {
+  const db = store(t);
+  const origin = Date.now();
+  const reading = (at, resetsAt) => normalizeUsage("user", {
+    accountId: "workspace", ordinaryUsageAllowed: true,
+    rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt } },
+  }, at);
+  const first = Math.floor(origin / 1000) + 600;
+  record(db, reading(origin, first));
+  const now = first * 1000 + 5_000;
+  const later = reading(now - 15_000, first + 40);
+  db.prepare("INSERT INTO live_quota VALUES (?, ?, ?, 'ready', ?)").run(profileKey(), "owner", now + 10_000, JSON.stringify(later));
+  assert.equal(query(db, "get_budget", "session", now).budgetUntil, new Date((first + 40) * 1000).toISOString());
 });

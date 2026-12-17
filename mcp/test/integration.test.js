@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/client";
@@ -21,28 +22,55 @@ function fixture(t) {
 const { appendFileSync, readFileSync, unlinkSync, existsSync } = require("node:fs");
 const { HOME } = process.env;
 let reading = process.env;
-// Consume one complete message per notification, independent of file timestamp resolution.
+let held;
+// Consume one complete message per file, independent of file timestamp resolution.
 setInterval(() => {
   const next = HOME + "/next";
-  if (!existsSync(next)) return;
-  reading = JSON.parse(readFileSync(next, "utf8"));
-  unlinkSync(next);
-  console.log(JSON.stringify({method: "account/updated"}));
+  if (existsSync(next)) {
+    reading = JSON.parse(readFileSync(next, "utf8"));
+    unlinkSync(next);
+    console.log(JSON.stringify({method: reading.NOTE || "account/updated"}));
+  }
+  // A held reply is sent once its release file exists.
+  if (held && existsSync(HOME + "/release")) {
+    unlinkSync(HOME + "/release");
+    console.log(JSON.stringify(held));
+    held = undefined;
+  }
 }, 20).unref();
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   appendFileSync(HOME + "/calls", method + "\\n");
   if (method === "initialized") return;
-  let result;
+  let result, after = "";
   if (method === "initialize") result = {};
-  else if (method === "account/read" && params.refreshToken === false) result = { account: { type: "chatgpt" }, userId: "user" };
+  else if (method === "account/read" && params.refreshToken === false) {
+    const { SWITCH } = reading;
+    result = { account: { type: "chatgpt" }, userId: reading.IDENTITY || "user" };
+    if (SWITCH > 0) {
+      // The switch is announced together with the reply that still names the previous account.
+      reading = { ...reading, SWITCH: SWITCH - 1, ACCOUNT: "other", IDENTITY: "other" };
+      after = JSON.stringify({method: "account/updated"}) + "\\n";
+    }
+  }
   else if (method === "account/rateLimits/read" && params.excludeResetCreditDetails === true) {
-    const { ACCOUNT, ALLOWED, USED, RESET } = reading;
+    const { ACCOUNT, ALLOWED, USED, RESET, CHANGES } = reading;
+    // A change is announced before its own reply, so the reader sees the notification first.
+    if (CHANGES > 0) {
+      reading = { ...reading, CHANGES: CHANGES - 1 };
+      console.log(JSON.stringify({method: "account/updated"}));
+    }
     result = { accountId: ACCOUNT, ordinaryUsageAllowed: ALLOWED === "" ? null : ALLOWED === "true", rateLimits: { primary: {
       usedPercent: Number(USED), windowDurationMins: 10080, resetsAt: Number(RESET)
     }}};
+    // A held reply lets a test observe the collector while it waits.
+    if (reading.HOLD > 0) {
+      reading = { ...reading, HOLD: reading.HOLD - 1 };
+      held = { id, result };
+      return;
+    }
   } else process.exit(1);
-  console.log(JSON.stringify({ id, result }));
+  process.stdout.write(JSON.stringify({ id, result }) + "\\n" + after);
 });
 `, { mode: 0o700 });
   return { HOME, CODEX_HOME: join(HOME, ".codex"), PATH: HOME + ":" + process.env.PATH, USED: "60", ALLOWED: "true", ACCOUNT: "workspace", RESET: String(reset) };
@@ -166,6 +194,51 @@ test("expired data never authorizes delegation, even after a successful read", a
   assert.match((await hook(expired, "prompt")).additionalContext, /unknown/);
 });
 
+test("two account changes during one read are re-read on the same connection", async t => {
+  const env = fixture(t);
+  const client = await connect(t, { ...env, CHANGES: "2" });
+  assert.equal((await client.callTool({ name: "get_usage" })).structuredContent.allowed, true);
+  assert.equal(await hook(env, "agent"), "");
+  const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
+  assert.equal(calls.filter(method => method === "initialize").length, 1);
+  assert.equal(calls.filter(method => method === "account/rateLimits/read").length, 3);
+});
+
+test("an account switch announced with the identity reply is read under the new account", async t => {
+  const env = fixture(t);
+  const client = await connect(t, { ...env, SWITCH: "1" });
+  await client.callTool({ name: "get_usage" });
+  const db = new DatabaseSync(join(env.HOME, ".codex-meter", "usage.sqlite"), { readOnly: true });
+  t.after(() => db.close());
+  const { snapshot } = db.prepare("SELECT snapshot FROM live_quota").get();
+  assert.equal(JSON.parse(snapshot).scope, createHash("sha256").update("other:other").digest("hex"));
+  const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
+  assert.equal(calls.filter(method => method === "account/read").length, 2);
+});
+
+test("a quota update re-reads in the background and keeps the last reading available", async t => {
+  const env = fixture(t);
+  const client = await connect(t, env);
+  const usage = async () => (await client.callTool({ name: "get_usage" })).structuredContent;
+  const first = await usage();
+  const reads = () => readFileSync(join(env.HOME, "calls"), "utf8").split("account/rateLimits/read").length - 1;
+  const staging = join(env.HOME, "staging");
+  writeFileSync(staging, JSON.stringify({ ...env, NOTE: "account/rateLimits/updated", HOLD: "1" }));
+  renameSync(staging, join(env.HOME, "next"));
+  const deadline = Date.now() + 8000;
+  while (reads() < 2) {
+    assert.ok(Date.now() < deadline, "App Server did not receive the background read");
+    await wait(10);
+  }
+  // The collector is waiting for the App Server. The previous reading still decides.
+  assert.equal(await hook(env, "agent"), "");
+  writeFileSync(join(env.HOME, "release"), "");
+  while ((await usage()).observedAt === first.observedAt) {
+    assert.ok(Date.now() < deadline, "Background read did not land");
+    await wait(35);
+  }
+});
+
 test("delegation resumes only after the backend grants permission again", async t => {
   const env = fixture(t);
   const client = await connect(t, env);
@@ -249,10 +322,14 @@ test("ten MCP sessions share one App Server and take over after the owner exits"
   const event = { session_id: "A" };
   assert.match((await hook(env, "prompt", event)).additionalContext, /unknown/);
   assert.equal((await hook(env, "agent", event)).permissionDecision, "deny");
+  // Priority needs a shared reading. An attempt without one stores nothing.
+  const enable = { ...event, hook_event_name: "UserPromptSubmit", prompt: "приоритет вкл" };
+  assert.deepEqual(await hook(env, "prompt", enable), { decision: "block", reason: "Не удалось изменить приоритет. Проверьте подключение к Codex и локальное хранилище." });
   const owner = await connect(t, env);
   const read = async client => (await client.callTool({ name: "get_usage" })).structuredContent;
   const first = await read(owner);
   assert.ok(first.observedAt);
+  assert.equal((await owner.callTool({ name: "get_budget", _meta: { sessionId: "A" } })).structuredContent.priority, false);
   const clients = await Promise.all(Array.from({ length: 9 }, () => connect(t, env)));
   const snapshots = await Promise.all(clients.map(read));
   assert.ok(snapshots.every(row => row.observedAt === first.observedAt));

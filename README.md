@@ -120,11 +120,9 @@ find codex-meter-extension -name '*.js' -maxdepth 3 -print0 | xargs -0 -n1 node 
 # manifest 检查
 node -e "JSON.parse(require('fs').readFileSync('codex-meter-extension/manifest.json','utf8'))"
 
-# 领域计算与接口适配测试
-node tests/config.test.js
-node tests/route-bootstrap.test.js
-node tests/usage-domain.test.js
-node tests/report-service.test.js
+# 全部离线测试（先安装测试依赖）
+npm ci --prefix tests --ignore-scripts
+node --test tests/*.test.cjs tests/*.test.js
 
 # 本地打包
 rm -f codex-meter-extension.zip
@@ -225,11 +223,9 @@ find codex-meter-extension -name '*.js' -maxdepth 3 -print0 | xargs -0 -n1 node 
 # manifest check
 node -e "JSON.parse(require('fs').readFileSync('codex-meter-extension/manifest.json','utf8'))"
 
-# Domain and endpoint adaptation tests
-node tests/config.test.js
-node tests/route-bootstrap.test.js
-node tests/usage-domain.test.js
-node tests/report-service.test.js
+# All offline tests (install test dependencies first)
+npm ci --prefix tests --ignore-scripts
+node --test tests/*.test.cjs tests/*.test.js
 
 # local package
 rm -f codex-meter-extension.zip

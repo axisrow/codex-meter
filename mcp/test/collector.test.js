@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { normalizeUsage } from "../codex.js";
 import { startCollector } from "../collector.js";
 import { open, query } from "../store.js";
 
@@ -20,12 +21,11 @@ function fixture(t) {
   return db;
 }
 
-function sample(now, seconds = 604800) {
-  return { scope: "a", usage: {
-    observedAt: new Date(now).toISOString(), allowed: true,
-    windows: [{ minutes: 10080, remainingPercent: 70, resetsAt: new Date(now + seconds * 1000).toISOString() }],
-  } };
-}
+// The same shape the collector receives from the Codex client.
+const sample = (now, seconds = 604800) => normalizeUsage("user", {
+  accountId: "workspace", ordinaryUsageAllowed: true,
+  rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor((now + seconds * 1000) / 1000) } },
+}, now);
 
 test("one collector renews every minute, fails closed and recovers without any agent request", async t => {
   const db = fixture(t);
@@ -93,4 +93,24 @@ test("a 90-second-old sample, expired window or changed profile cannot grant pri
     else process.env.CODEX_HOME = previous;
     stop();
   }
+});
+
+test("a quota update keeps the last reading while an account change withdraws it", async t => {
+  const db = fixture(t);
+  let invalidate;
+  let reads = 0;
+  const stop = startCollector(db, callback => {
+    invalidate = callback;
+    // The first read lands at once; the next one stays pending.
+    return { read: () => ++reads === 1 ? Promise.resolve(sample(Date.now())) : new Promise(() => {}), close() {} };
+  });
+  await new Promise(setImmediate);
+  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  invalidate(false);
+  await new Promise(setImmediate);
+  assert.equal(reads, 2);
+  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  invalidate(true);
+  assert.equal(query(db, "get_budget", "a"), null);
+  stop();
 });

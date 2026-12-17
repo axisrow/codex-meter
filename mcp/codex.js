@@ -32,6 +32,9 @@ export function normalizeUsage(userId, response, now) {
   };
 }
 
+// The MCP server waits a little longer than this for a cold profile's first reading.
+export const READ_TIMEOUT = 25_000;
+
 // One read is in flight at a time. Notifications can also arrive between reads.
 export function createCodexClient(invalidate = () => {}) {
   let child;
@@ -40,7 +43,7 @@ export function createCodexClient(invalidate = () => {}) {
   let revision = 0;
 
   function close(reason = "Codex usage unavailable") {
-    invalidate();
+    invalidate(true);
     request?.reject(new Error(reason));
     request = undefined;
     child?.kill("SIGKILL");
@@ -57,7 +60,8 @@ export function createCodexClient(invalidate = () => {}) {
     }
     if (message.method === "account/updated" || message.method === "account/rateLimits/updated") {
       revision++;
-      invalidate();
+      // Only an account change can make the last reading describe someone else.
+      invalidate(message.method === "account/updated");
       return;
     }
     if (!request || message.id !== request.id) return;
@@ -69,13 +73,13 @@ export function createCodexClient(invalidate = () => {}) {
   function call(method, params) {
     const id = ++nextId;
     return new Promise((resolve, reject) => {
-      request = { id, method, resolve, reject };
+      request = { id, resolve, reject };
       child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
     });
   }
 
   async function read() {
-    const timer = setTimeout(() => close("Codex quota timeout"), 25_000);
+    const timer = setTimeout(() => close("Codex quota timeout"), READ_TIMEOUT);
     try {
       if (!child) {
         // The account reader should not load this project's own MCP configuration.
@@ -95,15 +99,15 @@ export function createCodexClient(invalidate = () => {}) {
         });
         proc.stdin.write('{"method":"initialized"}\n');
       }
-      // A late account notification can land between the identity and quota replies.
-      for (let attempt = 0; attempt < 2; attempt++) {
+      // Account notifications can land anywhere between the identity and quota replies. Read again
+      // until one whole read sees a stable account; the timeout above bounds the retries.
+      for (;;) {
+        const before = revision;
         const account = await call("account/read", { refreshToken: false });
         if (account.account?.type !== "chatgpt" || !account.userId) throw new Error("Unidentified Codex account");
-        const before = revision;
         const limits = await call("account/rateLimits/read", { excludeResetCreditDetails: true });
         if (before === revision) return normalizeUsage(account.userId, limits, Date.now());
       }
-      throw new Error("Account changed during quota read");
     } catch (error) {
       close();
       throw error;

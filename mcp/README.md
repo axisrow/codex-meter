@@ -4,7 +4,7 @@ The local MCP server reads your current Codex quota with Chrome closed. The opti
 
 ## Install the Codex plugin
 
-Use Node.js 24 or later and a current Codex CLI signed in with ChatGPT. Run these commands from the repository root in a local checkout of the `feat/quota-mcp` branch. Install the dependencies before adding the plugin so the local copy includes them.
+Use Node.js 24 or later and a current Codex CLI signed in with ChatGPT. Run these commands from the repository root of a local checkout. Install the dependencies before adding the plugin so the local copy includes them.
 
 ```sh
 npm ci --prefix mcp --omit=dev --ignore-scripts
@@ -20,7 +20,7 @@ For an MCP client without plugin support, run `node /absolute/path/to/mcp/server
 
 The first connected MCP server for each Codex profile starts a single local Codex App Server. It reads the quota on startup, about once a minute while connected and on account or quota changes. Other sessions share the readings through SQLite. The collector renews its 15-second lease every five seconds. Another connected server can take over after a disconnect or an expired lease. Closing the last connection stops the collector.
 
-Both hooks read the local snapshot. They never start Codex or make network requests. At startup, a hook can report `unknown` before the first reading. Call `get_budget` to wait for the collector before starting expensive work. A tool call can wait up to 26 seconds on a cold profile. Check `observedAt` for the measurement time.
+Both hooks read the local snapshot. They never start Codex or make network requests. At startup, a hook can report `unknown` before the first reading. Call `get_budget` to wait for the collector before starting expensive work. A tool call can wait up to 26 seconds on a cold profile. Check `observedAt` for the measurement time. A quota update is read in the background while the last reading stays available; an account change or a lost connection withdraws it until the next reading. Hooks need a collector from this version: after upgrading from a version without one, they report `unknown` until a new MCP server has started.
 
 A failed refresh, an account change, an expired lease, a quota or budget boundary, or a reading at least 90 seconds old prevents new delegations until a fresh decision is available. When available, `lastReadingAgeSeconds` reports the age of the last reading after a failed refresh. Stale data never grants permission. Use the same `CODEX_HOME` for the MCP server and hooks.
 
@@ -66,7 +66,7 @@ The Chrome report contains daily token totals and separate model totals over the
 
 ## Data boundary
 
-The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores a short-lived collector lease and the latest reading per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
+The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores a short-lived collector lease and the latest reading per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. It uses write-ahead logging, so `usage.sqlite-wal` and `usage.sqlite-shm` sit beside it and hold the same data between checkpoints. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
 
 ## Verify locally
 
