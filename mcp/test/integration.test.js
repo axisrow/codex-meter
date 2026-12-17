@@ -253,6 +253,30 @@ test("delegation resumes only after the backend grants permission again", async 
   assert.equal(await hook(env, "agent"), "");
 });
 
+test("English priority commands share the Russian switch and require a standalone user message", async t => {
+  const env = fixture(t);
+  const client = await connect(t, env);
+  const priority = async sessionId =>
+    (await client.callTool({ name: "get_budget", _meta: { sessionId } })).structuredContent.priority;
+  const send = (prompt, extra = {}) => hook(env, "prompt", {
+    session_id: "A", hook_event_name: "UserPromptSubmit", prompt, ...extra,
+  });
+  assert.equal(await priority("A"), false);
+  assert.deepEqual(await send("  PRIORITY  ON "), { decision: "block", reason: "Session priority enabled." });
+  assert.equal(await priority("A"), true);
+  assert.equal(await priority("B"), false);
+  for (const prompt of ["explain priority off", "priority off please", "priority выкл"]) {
+    assert.equal((await send(prompt)).hookEventName, "UserPromptSubmit");
+  }
+  await send("priority off", { agent_id: "subagent" });
+  assert.equal(await priority("A"), true);
+  await send("приоритет выкл");
+  assert.equal(await priority("A"), false);
+  await send("приоритет вкл");
+  assert.deepEqual(await send("priority off"), { decision: "block", reason: "Session priority disabled." });
+  assert.equal(await priority("A"), false);
+});
+
 test("priority is an explicit per-session switch that survives ordinary turns", async t => {
   const env = fixture(t);
   // Codex CLI 0.178.0 builds tools/call metadata in codex-rs/core/src/mcp_tool_call.rs:

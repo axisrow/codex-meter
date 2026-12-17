@@ -58,7 +58,7 @@ node -e 'JSON.parse(require("node:fs").readFileSync("codex-meter-extension/manif
 ### MCP
 
 - Каждый подключённый MCP-сервер запускает `collector.js`; квоту через `codex.js` читает только владелец lease в таблице `live_quota` и в одной транзакции `BEGIN IMMEDIATE` пишет снапшот и общую историю (`record()`). Остальные серверы читают снапшот через `query()`.
-- Хуки (`hook.js prompt|agent`) не запускают Codex и не ходят в сеть: читают снапшот через `query()`; команда `приоритет вкл|выкл` меняет только переключатель сессии (`setPriority()`).
+- Хуки (`hook.js prompt|agent`) читают локальный снимок через `query()` без запуска Codex и сетевых запросов. Команды `приоритет вкл|выкл` и `priority on|off` меняют только приоритет текущей сессии (`setPriority()`).
 - `budgetAt()` в `store.js` считает бюджет сэмпла по общей истории (чистый расчёт — `budget.js`), `decision()` добавляет политику сессии: приоритет, блокировки, `canProceed`.
 - Вызов инструмента ждёт свежий снапшот дольше одного чтения Codex (`READ_TIMEOUT + 1_000` в `server.js`). Без свежих данных сервер и хуки отвечают одной формой `unavailable()`.
 - Инварианты: к Codex App Server уходят только `account/read` с `refreshToken: false` и `account/rateLimits/read`; идентификатор аккаунта — только `scope` = SHA-256(`<account_id>:<user_id>`); бывший владелец lease не перезаписывает запись преемника; устаревшие данные не дают разрешения.

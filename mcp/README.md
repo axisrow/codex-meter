@@ -49,8 +49,8 @@ Send one standalone message in the chat you want to change.
 
 | Message | Effect |
 | --- | --- |
-| `приоритет вкл` | Enable priority for this account and session until switched off |
-| `приоритет выкл` | Disable priority for this session, even when offline |
+| `priority on` or `приоритет вкл` | Enable priority for this account and session until switched off |
+| `priority off` or `приоритет выкл` | Disable priority for this session, even when offline |
 
 The trusted prompt hook handles the command locally and shows the result without sending it to the model. Enabling priority requires a fresh shared reading for the active account. Ordinary messages, quoted examples, completed turns and interruptions leave the toggle unchanged. Resuming the same chat preserves it. New sessions start with priority off. Old per-turn exceptions are ignored.
 
