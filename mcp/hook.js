@@ -13,18 +13,24 @@ if (mode !== "prompt" && mode !== "agent") process.exit(0);
 const session = typeof input?.session_id === "string" ? input.session_id.trim() : "";
 
 const command = mode === "prompt" && input?.hook_event_name === "UserPromptSubmit" &&
-  !input.agent_id && typeof input.prompt === "string" && /^приоритет\s+(вкл|выкл)$/iu.exec(input.prompt.trim());
+  !input.agent_id && typeof input.prompt === "string" &&
+  /^(?:приоритет\s+(вкл|выкл)|priority\s+(on|off))$/iu.exec(input.prompt.trim());
 input = undefined;
 if (command) {
   // Handle control messages locally without spending a model turn.
-  let reason = "Не удалось изменить приоритет этой сессии.";
+  const [, russian, english] = command;
+  const enable = english ? english.toLowerCase() === "on" : russian.toLowerCase() === "вкл";
+  let reason = english ? "Could not change priority for this session." : "Не удалось изменить приоритет этой сессии.";
   if (session) {
     try {
-      const enable = command[1].toLowerCase() === "вкл";
       setPriority(session, enable);
-      reason = enable ? "Приоритет сессии включён." : "Приоритет сессии выключен.";
+      reason = english
+        ? (enable ? "Session priority enabled." : "Session priority disabled.")
+        : (enable ? "Приоритет сессии включён." : "Приоритет сессии выключен.");
     } catch {
-      reason = "Не удалось изменить приоритет. Проверьте подключение к Codex и локальное хранилище.";
+      reason = english
+        ? "Could not change priority. Check your Codex connection and local storage."
+        : "Не удалось изменить приоритет. Проверьте подключение к Codex и локальное хранилище.";
     }
   }
   console.log(JSON.stringify({ decision: "block", reason }));
