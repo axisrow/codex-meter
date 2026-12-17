@@ -72,7 +72,7 @@ node -e 'JSON.parse(require("node:fs").readFileSync("codex-meter-extension/manif
 
 ### Тесты
 
-- Расширение: CommonJS, `node:test` + `node:assert/strict`, новые тесты — в `.cjs`. Три старых `.test.js` — обычные скрипты с `assert` без `node:test`. `content.js` автоматически проверяется только на i18n-ключи; его DOM-логика и `popup.js` — вручную в Chrome.
+- Расширение: CommonJS, `node:test` + `node:assert/strict`, новые тесты — в `.cjs`. Три старых `.test.js` — обычные скрипты с `assert` без `node:test`. `content.js` автоматически проверяется точечно: i18n-ключи (`tests/i18n.test.cjs`), селекторы окон квоты (`tests/quota-selection.test.js`) и `getPageLocale` (`tests/usage-page.test.cjs`); последние два вырезают блоки из исходника по точным якорям, так что переименование или перенос этих объявлений роняет suite. DOM-логика и `popup.js` — вручную в Chrome.
 - MCP: ESM, `node:test`. `collector.test.js` и `store.test.js` работают с реальным `store.js` во временном `HOME`; сэмплы собираются через `normalizeUsage()` из `codex.js`, чтобы форма совпадала с боевой. `integration.test.js` запускает настоящие `server.js` и `hook.js` с фейковым исполняемым файлом `codex` и читает `hooks/hooks.json` и `.mcp.json` как fixtures: эти конфиги связаны assertions с поведением, меняются вместе с кодом.
 - Все тесты офлайновые и не используют реальный аккаунт.
 
