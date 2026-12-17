@@ -253,7 +253,7 @@ test("delegation resumes only after the backend grants permission again", async 
   assert.equal(await hook(env, "agent"), "");
 });
 
-test("English priority commands share the Russian switch and require a standalone user message", async t => {
+test("quota commands are standalone, local and scoped to the sending session", async t => {
   const env = fixture(t);
   const client = await connect(t, env);
   const priority = async sessionId =>
@@ -262,18 +262,32 @@ test("English priority commands share the Russian switch and require a standalon
     session_id: "A", hook_event_name: "UserPromptSubmit", prompt, ...extra,
   });
   assert.equal(await priority("A"), false);
-  assert.deepEqual(await send("  PRIORITY  ON "), { decision: "block", reason: "Session priority enabled." });
-  assert.equal(await priority("A"), true);
-  assert.equal(await priority("B"), false);
-  for (const prompt of ["explain priority off", "priority off please", "priority выкл"]) {
+  const initial = await send("квота статус");
+  assert.equal(initial.decision, "block");
+  assert.match(initial.reason, /Контроль дневной квоты — ВКЛ/);
+  assert.match(initial.reason, /Остаток на неделю — 40%/);
+  assert.match(initial.reason, /Дневной бюджет — 10 п. п./);
+  assert.match(initial.reason, /Потрачено — 0 п. п./);
+  assert.match(initial.reason, /Остаток бюджета — 10 п. п./);
+  assert.match(initial.reason, /Следующий период — /);
+  assert.deepEqual(await send("  QUOTA  OFF "), { decision: "block", reason: "Daily quota control is off for this session." });
+  const status = await send("quota status");
+  assert.equal(status.decision, "block");
+  assert.match(status.reason, /Daily quota control — OFF/);
+  assert.match(status.reason, /Weekly remaining — 40%/);
+  assert.match(status.reason, /Next budget period — /);
+  assert.match((await send("quota status", { session_id: "B" })).reason, /control — ON/);
+  for (const prompt of ["explain quota on", "quota on please", "quota вкл", "квота status",
+    "priority on", "priority off", "приоритет вкл", "приоритет выкл"]) {
     assert.equal((await send(prompt)).hookEventName, "UserPromptSubmit");
   }
-  await send("priority off", { agent_id: "subagent" });
+  await send("quota on", { agent_id: "subagent" });
   assert.equal(await priority("A"), true);
-  await send("приоритет выкл");
+  assert.equal(await priority("B"), false);
+  await send("квота вкл");
   assert.equal(await priority("A"), false);
-  await send("приоритет вкл");
-  assert.deepEqual(await send("priority off"), { decision: "block", reason: "Session priority disabled." });
+  await send("квота выкл");
+  assert.deepEqual(await send("quota on"), { decision: "block", reason: "Daily quota control is on for this session." });
   assert.equal(await priority("A"), false);
 });
 
@@ -284,13 +298,13 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   const meta = sessionId => ({ _meta: { callId: "call-1", threadId: "thread-A", ...(sessionId && { sessionId }) } });
   const a = { session_id: "A" };
   const b = { session_id: "B" };
-  const request = { ...a, hook_event_name: "UserPromptSubmit", prompt: "приоритет вкл" };
+  const request = { ...a, hook_event_name: "UserPromptSubmit", prompt: "квота выкл" };
   const spent = { ...env, USED: "75" };
   const client = await connect(t, env);
   const check = async (params, args) =>
     (await client.callTool({ name: "get_budget", arguments: args, ...params })).structuredContent;
   await check(meta("A"));
-  assert.deepEqual(await hook(env, "prompt", request), { decision: "block", reason: "Приоритет сессии включён." });
+  assert.deepEqual(await hook(env, "prompt", request), { decision: "block", reason: "Контроль дневной квоты выключен для этой сессии." });
   await update(client, env, spent);
   const active = await check(meta("A"));
   assert.equal(active.priority, true);
@@ -298,6 +312,9 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.equal(active.overBudget, true);
   assert.equal(active.reason, "daily_budget");
   assert.equal(active.remainingPoints, 0);
+  const status = session => hook(env, "prompt", { ...request, ...session, prompt: "квота статус" });
+  assert.match((await status(a)).reason, /Бюджет исчерпан, перерасход разрешён/);
+  assert.match((await status(b)).reason, /Пауза по дневному бюджету/);
   // The collector takes the first observation, shared by every session.
   const shared = await check(meta());
   assert.equal(shared.spentPoints, 15);
@@ -321,16 +338,20 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   for (const change of [{ USED: "100" }, { ALLOWED: "false" }, { ALLOWED: "" }]) {
     await update(client, env, { ...spent, ...change });
     assert.equal((await hook(env, "agent", a)).permissionDecision, "deny");
+    assert.doesNotMatch((await status(a)).reason, /перерасход разрешён/);
   }
   await update(client, env, { ...spent, ACCOUNT: "other" });
   assert.equal((await check(meta("A"))).priority, false);
   await update(client, env, spent);
-  await hook(spent, "prompt", { ...request, prompt: "объясни приоритет выкл" });
+  await hook(spent, "prompt", { ...request, prompt: "объясни квота вкл" });
   assert.equal((await check(meta("A"))).priority, true);
   await update(client, env, { RESET: "1" });
   assert.equal((await hook(env, "agent", a)).permissionDecision, "deny");
-  const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "ПРИОРИТЕТ ВЫКЛ" });
-  assert.equal(off.reason, "Приоритет сессии выключен.");
+  assert.deepEqual(await status(a), { decision: "block", reason: "Нет свежих данных о квоте." });
+  const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "КВОТА ВКЛ" });
+  assert.equal(off.reason, "Контроль дневной квоты включён для этой сессии.");
+  assert.equal((await hook(env, "prompt", { ...request, prompt: "quota status" })).reason, "No fresh quota data available.");
+  assert.match((await hook(env, "prompt", { ...request, prompt: "quota off" })).reason, /Could not change quota control/);
   await client.close();
   writeFileSync(join(env.HOME, "next"), JSON.stringify(spent));
   const resumed = await connect(t, env);
@@ -347,8 +368,8 @@ test("ten MCP sessions share one App Server and take over after the owner exits"
   assert.match((await hook(env, "prompt", event)).additionalContext, /unknown/);
   assert.equal((await hook(env, "agent", event)).permissionDecision, "deny");
   // Priority needs a shared reading. An attempt without one stores nothing.
-  const enable = { ...event, hook_event_name: "UserPromptSubmit", prompt: "приоритет вкл" };
-  assert.deepEqual(await hook(env, "prompt", enable), { decision: "block", reason: "Не удалось изменить приоритет. Проверьте подключение к Codex и локальное хранилище." });
+  const enable = { ...event, hook_event_name: "UserPromptSubmit", prompt: "квота выкл" };
+  assert.deepEqual(await hook(env, "prompt", enable), { decision: "block", reason: "Не удалось изменить контроль квоты. Проверьте подключение к Codex и локальное хранилище." });
   const owner = await connect(t, env);
   const read = async client => (await client.callTool({ name: "get_usage" })).structuredContent;
   const first = await read(owner);

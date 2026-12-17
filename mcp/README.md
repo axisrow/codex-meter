@@ -43,18 +43,19 @@ Daily spend covers the interval between the first and last observation that day.
 
 `UserPromptSubmit` adds guidance without blocking questions. `PreToolUse` denies new agent launches and follow-ups when `canProceed` is false. Active work can still consume quota. Hooks cannot interrupt every model request, reserve spending for concurrent agents or enforce a service-wide cap. They require a client with trusted hooks.
 
-## Session priority
+## Daily quota control
 
-Send one standalone message in the chat you want to change.
+Send one standalone message in the chat you want to check or change. Commands are case-insensitive.
 
-| Message | Effect |
-| --- | --- |
-| `priority on` or `приоритет вкл` | Enable priority for this account and session until switched off |
-| `priority off` or `приоритет выкл` | Disable priority for this session, even when offline |
+| English | Русский | Effect |
+| --- | --- | --- |
+| `quota on` | `квота вкл` | Enforce the local daily budget (default). Works offline. |
+| `quota off` | `квота выкл` | Allow daily overrun for this account and session until re-enabled. Requires a fresh reading. |
+| `quota status` | `квота статус` | Show the current setting, weekly balance, daily budget, spend, remainder, decision and next budget period in local time. No changes. |
 
-The trusted prompt hook handles the command locally and shows the result without sending it to the model. Enabling priority requires a fresh shared reading for the active account. Ordinary messages, quoted examples, completed turns and interruptions leave the toggle unchanged. Resuming the same chat preserves it. New sessions start with priority off. Old per-turn exceptions are ignored.
+The trusted prompt hook handles commands locally and replies in the command language without sending the message to a model. These commands do not change Fast Mode, account limits or billing. Ordinary messages and quoted examples leave the setting unchanged. Resuming the same chat preserves its setting. The previous priority commands are retired.
 
-`get_budget` reports `priority`, `overBudget` and `canProceed`. Call it without arguments. Codex CLI sends the calling session as `sessionId` in each tool call's request metadata, and tool arguments cannot select another session. A client that sends no session metadata gets `priority: null`, and a spent daily allowance stays undecided (`canProceed: null`): the current turn's hook decision applies, or the allowance itself where there is no hook. MCP cannot change priority. Only the session ID and hashed account scope are stored for the toggle. The collector records the shared baseline independently of priority. Priority permits exceeding just the local daily budget. The shared counter still records all spending. Missing permission, stale data and exhausted account limits still block heavy work and delegation.
+The storage and MCP fields are unchanged. `priority: true` means daily quota control is **off**. `overBudget` and `canProceed` still report spending and permission independently. Call `get_budget` without arguments. Codex CLI sends `sessionId` in request metadata. MCP cannot select another session via arguments or change the setting. If the client omits the session ID, `priority` is null. When `canProceed` is also null, follow the current turn's hook decision or respect the daily budget if no hook ran. Missing permission, stale data and exhausted account limits still block heavy work and delegation.
 
 ## Optional Chrome history
 
