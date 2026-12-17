@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -17,8 +18,17 @@ function fixture(t) {
   t.after(() => rmSync(HOME, { recursive: true, force: true }));
   const executable = join(HOME, "codex");
   writeFileSync(executable, `#!/usr/bin/env node
-const { appendFileSync } = require("node:fs");
-const { HOME, USED, ALLOWED, ACCOUNT, RESET } = process.env;
+const { appendFileSync, readFileSync, unlinkSync, existsSync } = require("node:fs");
+const { HOME } = process.env;
+let reading = process.env;
+// Consume one complete message per notification, independent of file timestamp resolution.
+setInterval(() => {
+  const next = HOME + "/next";
+  if (!existsSync(next)) return;
+  reading = JSON.parse(readFileSync(next, "utf8"));
+  unlinkSync(next);
+  console.log(JSON.stringify({method: "account/updated"}));
+}, 20).unref();
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   appendFileSync(HOME + "/calls", method + "\\n");
@@ -27,6 +37,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "initialize") result = {};
   else if (method === "account/read" && params.refreshToken === false) result = { account: { type: "chatgpt" }, userId: "user" };
   else if (method === "account/rateLimits/read" && params.excludeResetCreditDetails === true) {
+    const { ACCOUNT, ALLOWED, USED, RESET } = reading;
     result = { accountId: ACCOUNT, ordinaryUsageAllowed: ALLOWED === "" ? null : ALLOWED === "true", rateLimits: { primary: {
       usedPercent: Number(USED), windowDurationMins: 10080, resetsAt: Number(RESET)
     }}};
@@ -34,7 +45,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   console.log(JSON.stringify({ id, result }));
 });
 `, { mode: 0o700 });
-  return { HOME, PATH: HOME + ":" + process.env.PATH, USED: "60", ALLOWED: "true", ACCOUNT: "workspace", RESET: String(reset) };
+  return { HOME, CODEX_HOME: join(HOME, ".codex"), PATH: HOME + ":" + process.env.PATH, USED: "60", ALLOWED: "true", ACCOUNT: "workspace", RESET: String(reset) };
 }
 
 async function connect(t, env) {
@@ -43,6 +54,22 @@ async function connect(t, env) {
   await client.connect(new StdioClientTransport({ ...config, cwd: join(root, config.cwd), env }));
   t.after(() => client.close());
   return client;
+}
+
+// Only the fake App Server changes state. Neither hooks nor tool requests carry usage.
+async function update(client, env, change) {
+  const usage = () => client.callTool({ name: "get_usage" });
+  const previous = (await usage()).structuredContent.observedAt;
+  const staging = join(env.HOME, "staging");
+  writeFileSync(staging, JSON.stringify({ ...env, ...change }));
+  renameSync(staging, join(env.HOME, "next"));
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    await wait(35);
+    const result = await usage();
+    if (result.isError || result.structuredContent.observedAt !== previous) return result;
+  }
+  assert.fail("App Server notification did not refresh the shared sample");
 }
 
 async function hook(env, kind, event = {}) {
@@ -81,6 +108,7 @@ test("MCP advertises only reads and shares the same budget with concurrent hooks
   assert.equal(first.state, "normal");
   assert.equal(first.allowancePoints, 10);
   const depleted = { ...env, USED: "72" };
+  await update(client, env, depleted);
   const [prompt, agent, second] = await Promise.all([
     hook(depleted, "prompt"), hook(depleted, "agent"), connect(t, depleted),
   ]);
@@ -90,10 +118,14 @@ test("MCP advertises only reads and shares the same budget with concurrent hooks
   const { daily } = (await second.callTool({ name: "get_usage_history" })).structuredContent;
   assert.equal(daily[0].weeklyRemainingPercent, 28);
   if (daily[0].date === first.observedAt.slice(0, 10)) assert.equal(daily[0].observedSpentPoints, 12);
-  assert.equal((await hook({ ...depleted, RESET: String(reset + 3) }, "agent")).permissionDecision, "deny");
-  assert.equal(await hook({ ...depleted, ACCOUNT: "other" }, "agent"), "");
-  assert.equal(await hook({ ...depleted, RESET: String(reset + 86400) }, "agent"), "");
+  await update(client, env, { ...depleted, RESET: String(reset + 3) });
+  assert.equal((await hook(env, "agent")).permissionDecision, "deny");
+  await update(client, env, { ...depleted, ACCOUNT: "other" });
+  assert.equal(await hook(env, "agent"), "");
+  await update(client, env, { ...depleted, RESET: String(reset + 86400) });
+  assert.equal(await hook(env, "agent"), "");
   const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
+  assert.equal(calls.filter(method => method === "initialize").length, 1);
   assert.deepEqual(new Set(calls), new Set(["initialize", "initialized", "account/read", "account/rateLimits/read"]));
 });
 
@@ -126,8 +158,8 @@ test("expired data never authorizes delegation, even after a successful read", a
   const current = await connect(t, env);
   assert.equal((await current.callTool({ name: "get_usage" })).structuredContent.windows.length, 1);
   const expired = { ...env, RESET: "1" };
-  const client = await connect(t, expired);
-  const result = await client.callTool({ name: "get_budget" });
+  await update(current, env, expired);
+  const result = await current.callTool({ name: "get_budget" });
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent.state, "unknown");
   assert.equal((await hook(expired, "agent")).permissionDecision, "deny");
@@ -136,11 +168,16 @@ test("expired data never authorizes delegation, even after a successful read", a
 
 test("delegation resumes only after the backend grants permission again", async t => {
   const env = fixture(t);
-  const decision = async ALLOWED => (await hook({ ...env, ALLOWED }, "agent")).permissionDecision;
+  const client = await connect(t, env);
+  const decision = async ALLOWED => {
+    await update(client, env, { ALLOWED });
+    return (await hook(env, "agent")).permissionDecision;
+  };
   assert.equal(await decision("false"), "deny");
   assert.equal(await decision(""), "deny");
   assert.match((await hook({ ...env, ALLOWED: "" }, "prompt")).additionalContext, /permission_unverified/);
-  assert.equal(await hook({ ...env, ALLOWED: "true" }, "agent"), "");
+  await update(client, env, { ALLOWED: "true" });
+  assert.equal(await hook(env, "agent"), "");
 });
 
 test("priority is an explicit per-session switch that survives ordinary turns", async t => {
@@ -152,17 +189,19 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   const b = { session_id: "B" };
   const request = { ...a, hook_event_name: "UserPromptSubmit", prompt: "приоритет вкл" };
   const spent = { ...env, USED: "75" };
-  const client = await connect(t, spent);
+  const client = await connect(t, env);
   const check = async (params, args) =>
     (await client.callTool({ name: "get_budget", arguments: args, ...params })).structuredContent;
+  await check(meta("A"));
   assert.deepEqual(await hook(env, "prompt", request), { decision: "block", reason: "Приоритет сессии включён." });
+  await update(client, env, spent);
   const active = await check(meta("A"));
   assert.equal(active.priority, true);
   assert.equal(active.canProceed, true);
   assert.equal(active.overBudget, true);
   assert.equal(active.reason, "daily_budget");
   assert.equal(active.remainingPoints, 0);
-  // Activation takes the first observation, so its reading anchors the budget that other sessions share.
+  // The collector takes the first observation, shared by every session.
   const shared = await check(meta());
   assert.equal(shared.spentPoints, 15);
   assert.equal(shared.state, "paused");
@@ -182,16 +221,46 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.match(next.additionalContext, /daily overrun/);
   assert.equal(await hook(spent, "agent", a), "");
   assert.equal((await hook(spent, "agent", b)).permissionDecision, "deny");
-  for (const change of [{ USED: "100" }, { ALLOWED: "false" }, { ALLOWED: "" }, { RESET: "1" }]) {
-    assert.equal((await hook({ ...spent, ...change }, "agent", a)).permissionDecision, "deny");
+  for (const change of [{ USED: "100" }, { ALLOWED: "false" }, { ALLOWED: "" }]) {
+    await update(client, env, { ...spent, ...change });
+    assert.equal((await hook(env, "agent", a)).permissionDecision, "deny");
   }
-  const other = await connect(t, { ...spent, ACCOUNT: "other" });
-  assert.equal((await other.callTool({ name: "get_budget", ...meta("A") })).structuredContent.priority, false);
+  await update(client, env, { ...spent, ACCOUNT: "other" });
+  assert.equal((await check(meta("A"))).priority, false);
+  await update(client, env, spent);
   await hook(spent, "prompt", { ...request, prompt: "объясни приоритет выкл" });
   assert.equal((await check(meta("A"))).priority, true);
+  await update(client, env, { RESET: "1" });
+  assert.equal((await hook(env, "agent", a)).permissionDecision, "deny");
   const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "ПРИОРИТЕТ ВЫКЛ" });
   assert.equal(off.reason, "Приоритет сессии выключен.");
-  assert.equal((await check(meta("A"))).canProceed, false);
+  await client.close();
+  writeFileSync(join(env.HOME, "next"), JSON.stringify(spent));
+  const resumed = await connect(t, env);
+  const after = await resumed.callTool({ name: "get_budget", ...meta("A") });
+  assert.equal(after.structuredContent.priority, false);
+  assert.equal(after.structuredContent.canProceed, false);
   await hook(spent, "prompt", { ...request, prompt: "[приоритет] finish" });
-  assert.equal((await check(meta("A"))).priority, false);
+  assert.equal((await resumed.callTool({ name: "get_budget", ...meta("A") })).structuredContent.priority, false);
+});
+
+test("ten MCP sessions share one App Server and take over after the owner exits", async t => {
+  const env = fixture(t);
+  const event = { session_id: "A" };
+  assert.match((await hook(env, "prompt", event)).additionalContext, /unknown/);
+  assert.equal((await hook(env, "agent", event)).permissionDecision, "deny");
+  const owner = await connect(t, env);
+  const read = async client => (await client.callTool({ name: "get_usage" })).structuredContent;
+  const first = await read(owner);
+  assert.ok(first.observedAt);
+  const clients = await Promise.all(Array.from({ length: 9 }, () => connect(t, env)));
+  const snapshots = await Promise.all(clients.map(read));
+  assert.ok(snapshots.every(row => row.observedAt === first.observedAt));
+  assert.equal(await hook(env, "agent", event), "");
+  const calls = () => readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
+  assert.deepEqual(calls(), ["initialize", "initialized", "account/read", "account/rateLimits/read"]);
+  await owner.close();
+  const next = await read(clients[0]);
+  assert.ok(next.observedAt > first.observedAt);
+  assert.equal(calls().filter(method => method === "initialize").length, 2);
 });

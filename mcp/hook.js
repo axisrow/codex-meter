@@ -1,6 +1,5 @@
 import { text } from "node:stream/consumers";
-import { readUsage } from "./codex.js";
-import { measure, setPriority } from "./store.js";
+import { open, query, setPriority, unavailable } from "./store.js";
 
 const mode = process.argv[2];
 let input;
@@ -11,8 +10,7 @@ try {
 }
 // A session that loaded older hook definitions can still name a removed mode.
 if (mode !== "prompt" && mode !== "agent") process.exit(0);
-const session = typeof input?.session_id === "string" && input.session_id.trim()
-  ? { session_id: input.session_id } : null;
+const session = typeof input?.session_id === "string" ? input.session_id.trim() : "";
 
 const command = mode === "prompt" && input?.hook_event_name === "UserPromptSubmit" &&
   !input.agent_id && typeof input.prompt === "string" && /^приоритет\s+(вкл|выкл)$/iu.exec(input.prompt.trim());
@@ -23,14 +21,7 @@ if (command) {
   if (session) {
     try {
       const enable = command[1].toLowerCase() === "вкл";
-      let scope = null;
-      if (enable) {
-        const reading = await readUsage();
-        // Activation records its observation, so later checks count spending since then.
-        measure(reading, "get_budget", session);
-        scope = reading.scope;
-      }
-      setPriority(session.session_id, scope);
+      setPriority(session, enable);
       reason = enable ? "Приоритет сессии включён." : "Приоритет сессии выключен.";
     } catch {
       reason = "Не удалось изменить приоритет. Проверьте подключение к Codex и локальное хранилище.";
@@ -40,11 +31,16 @@ if (command) {
   process.exit(0);
 }
 
+let db;
 let budget;
 try {
-  budget = measure(await readUsage(), "get_budget", session);
-} catch {
-  budget = { state: "unknown", canProceed: false, reason: "Live Codex quota unavailable" };
+  db = open({ readOnly: true });
+  budget = query(db, "get_budget", session) ?? unavailable();
+} catch (error) {
+  // A missing database or a failed refresh must not grant delegation.
+  budget = unavailable(error);
+} finally {
+  db?.close();
 }
 
 const summary = "Codex quota: " + JSON.stringify(budget);

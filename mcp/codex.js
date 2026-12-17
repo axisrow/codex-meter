@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
+import { homedir } from "node:os";
 
 export function normalizeUsage(userId, response, now) {
   const limits = response.rateLimitsByLimitId?.codex ?? response.rateLimits;
@@ -31,40 +32,85 @@ export function normalizeUsage(userId, response, now) {
   };
 }
 
-// A short-lived stdio client. No thread, model request, login or account change.
-export async function readUsage() {
-  const child = spawn("codex", ["app-server", "--stdio"], {
-    stdio: ["pipe", "pipe", "ignore"],
-    timeout: 8000,
-    killSignal: "SIGKILL",
-  });
-  const lines = createInterface({ input: child.stdout });
-  child.on("error", () => lines.close());
-  child.stdin.on("error", () => lines.close());
-  const send = message => child.stdin.write(JSON.stringify(message) + "\n");
-  try {
-    send({ id: 1, method: "initialize", params: {
-      clientInfo: { name: "codex_meter", title: "Codex Meter", version: "0.1.0" },
-    } });
-    let userId;
-    for await (const line of lines) {
-      const { id, result, error } = JSON.parse(line);
-      if (error) break;
-      if (id === 1) {
-        send({ method: "initialized" });
-        send({ id: 2, method: "account/read", params: { refreshToken: false } });
-      } else if (id === 2) {
-        if (result.account?.type !== "chatgpt" || !result.userId) break;
-        userId = result.userId;
-        send({ id: 3, method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } });
-      } else if (id === 3) {
-        return normalizeUsage(userId, result, Date.now());
-      }
-    }
-    throw new Error("Codex usage unavailable");
-  } finally {
-    lines.close();
-    child.stdin.end();
-    child.kill();
+// One read is in flight at a time. Notifications can also arrive between reads.
+export function createCodexClient(invalidate = () => {}) {
+  let child;
+  let request;
+  let nextId = 0;
+  let revision = 0;
+
+  function close(reason = "Codex usage unavailable") {
+    invalidate();
+    request?.reject(new Error(reason));
+    request = undefined;
+    child?.kill("SIGKILL");
+    child = undefined;
   }
+
+  function receive(line) {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      close();
+      return;
+    }
+    if (message.method === "account/updated" || message.method === "account/rateLimits/updated") {
+      revision++;
+      invalidate();
+      return;
+    }
+    if (!request || message.id !== request.id) return;
+    if (message.error) return close();
+    request.resolve(message.result);
+    request = undefined;
+  }
+
+  function call(method, params) {
+    const id = ++nextId;
+    return new Promise((resolve, reject) => {
+      request = { id, method, resolve, reject };
+      child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+    });
+  }
+
+  async function read() {
+    const timer = setTimeout(() => close("Codex quota timeout"), 25_000);
+    try {
+      if (!child) {
+        // The account reader should not load this project's own MCP configuration.
+        const proc = spawn("codex", ["app-server", "--stdio"], {
+          cwd: homedir(), stdio: ["pipe", "pipe", "ignore"],
+        });
+        child = proc;
+        const disconnected = () => { if (child === proc) close(); };
+        proc.on("error", disconnected);
+        proc.stdin.on("error", disconnected);
+        const lines = createInterface({ input: proc.stdout });
+        lines.on("line", line => { if (child === proc) receive(line); });
+        lines.on("close", disconnected);
+        lines.on("error", disconnected);
+        await call("initialize", {
+          clientInfo: { name: "codex_meter", title: "Codex Meter", version: "0.1.0" },
+        });
+        proc.stdin.write('{"method":"initialized"}\n');
+      }
+      // A late account notification can land between the identity and quota replies.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const account = await call("account/read", { refreshToken: false });
+        if (account.account?.type !== "chatgpt" || !account.userId) throw new Error("Unidentified Codex account");
+        const before = revision;
+        const limits = await call("account/rateLimits/read", { excludeResetCreditDetails: true });
+        if (before === revision) return normalizeUsage(account.userId, limits, Date.now());
+      }
+      throw new Error("Account changed during quota read");
+    } catch (error) {
+      close();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { read, close };
 }

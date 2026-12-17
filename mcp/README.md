@@ -16,11 +16,19 @@ Open a new Codex session. Review and trust the hook definitions in `/hooks` befo
 
 For an MCP client without plugin support, run `node /absolute/path/to/mcp/server.js` over stdio. For the tools alone in Codex, run `codex mcp add codex-meter -- node "$PWD/mcp/server.js"` after installing the dependencies. Unlike `.mcp.json`, this entry does not forward the profile directory, and Codex passes no `CODEX_HOME` to a stdio server by default. With separate work and personal profiles the server would then read the default account. Add `env_vars = ["CODEX_HOME"]` to `[mcp_servers.codex-meter]` in that profile's `config.toml`, or register one fixed profile with `codex mcp add codex-meter --env CODEX_HOME=/path/to/profile -- node "$PWD/mcp/server.js"`. Use one installation method to avoid duplicate registrations. Standalone MCP clients need their own policy for acting on the budget.
 
+## Shared quota readings
+
+The first connected MCP server for each Codex profile starts a single local Codex App Server. It reads the quota on startup, about once a minute while connected and on account or quota changes. Other sessions share the readings through SQLite. The collector renews its 15-second lease every five seconds. Another connected server can take over after a disconnect or an expired lease. Closing the last connection stops the collector.
+
+Both hooks read the local snapshot. They never start Codex or make network requests. At startup, a hook can report `unknown` before the first reading. Call `get_budget` to wait for the collector before starting expensive work. A tool call can wait up to 26 seconds on a cold profile. Check `observedAt` for the measurement time.
+
+A failed refresh, an account change, an expired lease, a quota or budget boundary, or a reading at least 90 seconds old prevents new delegations until a fresh decision is available. When available, `lastReadingAgeSeconds` reports the age of the last reading after a failed refresh. Stale data never grants permission. Use the same `CODEX_HOME` for the MCP server and hooks.
+
 ## Tools and decisions
 
 | Read-only tool | Result |
 | --- | --- |
-| `get_usage` | Actual Codex windows, remaining percentages, observation and reset times in UTC |
+| `get_usage` | Latest observed Codex windows, remaining percentages, observation and reset times in UTC |
 | `get_usage_history` | Weekly balance and observed spend per UTC day and quota window for up to 45 days, plus the latest matching Chrome report if available |
 | `get_budget` | Shared daily allowance, consumption and remainder in percentage points, recent pace and estimated early exhaustion |
 
@@ -44,9 +52,9 @@ Send one standalone message in the chat you want to change.
 | `приоритет вкл` | Enable priority for this account and session until switched off |
 | `приоритет выкл` | Disable priority for this session, even when offline |
 
-The trusted prompt hook handles the command locally and shows the result without sending it to the model. Ordinary messages, quoted examples, completed turns and interruptions leave the toggle unchanged. Resuming the same chat preserves it. New sessions start with priority off. Old per-turn exceptions are ignored.
+The trusted prompt hook handles the command locally and shows the result without sending it to the model. Enabling priority requires a fresh shared reading for the active account. Ordinary messages, quoted examples, completed turns and interruptions leave the toggle unchanged. Resuming the same chat preserves it. New sessions start with priority off. Old per-turn exceptions are ignored.
 
-`get_budget` reports `priority`, `overBudget` and `canProceed`. Call it without arguments. Codex CLI sends the calling session as `sessionId` in each tool call's request metadata, and tool arguments cannot select another session. A client that sends no session metadata gets `priority: null`, and a spent daily allowance stays undecided (`canProceed: null`): the current turn's hook decision applies, or the allowance itself where there is no hook. MCP cannot change priority. Only the session ID and hashed account scope are stored for the toggle. Enabling priority records that reading as a shared observation, so later checks count spending since activation. Priority permits exceeding just the local daily budget. The shared counter still records all spending. Missing permission, stale data and exhausted account limits still block heavy work and delegation.
+`get_budget` reports `priority`, `overBudget` and `canProceed`. Call it without arguments. Codex CLI sends the calling session as `sessionId` in each tool call's request metadata, and tool arguments cannot select another session. A client that sends no session metadata gets `priority: null`, and a spent daily allowance stays undecided (`canProceed: null`): the current turn's hook decision applies, or the allowance itself where there is no hook. MCP cannot change priority. Only the session ID and hashed account scope are stored for the toggle. The collector records the shared baseline independently of priority. Priority permits exceeding just the local daily budget. The shared counter still records all spending. Missing permission, stale data and exhausted account limits still block heavy work and delegation.
 
 ## Optional Chrome history
 
@@ -58,7 +66,7 @@ The Chrome report contains daily token totals and separate model totals over the
 
 ## Data boundary
 
-The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
+The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores a short-lived collector lease and the latest reading per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
 
 ## Verify locally
 
