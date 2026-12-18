@@ -747,6 +747,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     if (mode === "exit") return process.stdout.write(JSON.stringify({ id, result }) + "\\n",
       () => setTimeout(() => process.exit(1), 50));
   }
+  // The CLI may print a warning on stdout, with a reply or while idle. 42 is JSON, but not a message.
+  if (mode === "noise") process.stdout.write("warning: not JSON\\n");
+  if (mode === "noise_idle") setTimeout(() => process.stdout.write("warning: not JSON\\n"), 50);
+  if (mode === "scalar") return console.log("42");
   console.log(JSON.stringify({ id, result }));
 });
 `, { mode: 0o700 });
@@ -794,6 +798,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     ["account_failed", "account_failed", 0],
     ["quota_failed", "quota_failed", 0],
     ["quota_timeout", "quota_timeout", READ_TIMEOUT],
+    // A stray line from the CLI while a reply is awaited.
+    ["noise", "invalid_reply", 0],
+    ["scalar", "invalid_reply", 0],
   ]) {
     const failed = await attempt(value, patience);
     assert.equal(failed.reason, reason, value);
@@ -813,6 +820,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   await until(() => state().reason === "disconnected");
   assert.equal(state().weeklyRemainingPercent, 40);
   assert.equal(state().canProceed, null);
+  // A stray line while idle reads as a disconnect. Its own cause is lost.
+  assert.equal((await attempt("noise_idle")).canProceed, true);
+  await until(() => state().reason === "disconnected");
   const before = spawns();
   mode("ok");
   t.mock.timers.tick(5000);
@@ -1010,4 +1020,126 @@ test("the hook socket marks a handled hook that has nothing to say", bounded, as
   t.after(() => ipc.close());
   const event = { session_id: "A", hook_event_name: "PreToolUse", tool_name: "spawn_agent" };
   assert.equal(await ask(path, JSON.stringify(event)), "null\n");
+});
+
+test("a hook that is not a command states the decision and the advice exactly", t => {
+  const { write } = store(t);
+  const db = open();
+  t.after(() => db.close());
+  const now = Date.now();
+  const reset = Math.floor(now / 1000) + 4 * 86400;
+  // The observations of one account, each that many seconds ago, oldest first.
+  const land = (observations, status) => {
+    db.exec("DELETE FROM samples; DELETE FROM blocks; DELETE FROM session_priority");
+    const samples = observations.map(([ago, left, allowed = true]) => normalizeUsage("user", {
+      accountId: "workspace", ordinaryUsageAllowed: allowed,
+      rateLimits: { primary: { usedPercent: 100 - left, windowDurationMins: 10080, resetsAt: reset } },
+    }, now - ago * 1000));
+    for (const sample of samples) record(db, sample);
+    write("UPDATE quota_state SET status=?, snapshot=?, retry_at=NULL", status, JSON.stringify(samples.at(-1)));
+  };
+  const pause = "Pause expensive work and delegation. Brief answers and quota checks are OK. Tell the user why.";
+  const warning = "Warn that Meter is unavailable. Continue without a daily budget check.";
+  const deny = "Pause delegation. Check get_budget before resuming.";
+  for (const [state, observations, status, advice, agent] of [
+    ["normal", [[0, 40]], "ready", "Stay within the shared allowance.", "none"],
+    ["ahead of pace", [[3600, 40], [0, 39]], "ready",
+      "Pace exceeds the sustainable rate. Prioritize essential work, limit context and parallelism.", "none"],
+    ["daily budget", [[3600, 40], [0, 5]], "ready", pause, "deny"],
+    ["account limit", [[0, 40, false]], "ready", pause, "deny"],
+    ["unknown", [[0.5, 40]], "account_timeout", warning, "warning"],
+  ]) {
+    land(observations, status);
+    const summary = "Codex quota: " + JSON.stringify(query(db, "get_budget", "A"));
+    const hook = (mode, event) => handleHook(mode, { session_id: "A", ...event });
+    assert.deepEqual(hook("prompt", { hook_event_name: "UserPromptSubmit", prompt: "continue" }),
+      { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: summary + ". " + advice } }, state);
+    assert.deepEqual(hook("agent", { hook_event_name: "PreToolUse", tool_name: "spawn_agent" }), {
+      none: undefined,
+      deny: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
+        permissionDecisionReason: summary + ". " + deny } },
+      warning: { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: summary + ". " + warning } },
+    }[agent], state);
+  }
+});
+
+test("a client that leaves before the answer does not stop the hook socket", bounded, async t => {
+  const { file } = store(t);
+  const path = join(dirname(file), "prompt.sock");
+  const ipc = listenHook("prompt", path);
+  await new Promise((resolve, reject) => { ipc.once("listening", resolve); ipc.once("error", reject); });
+  t.after(() => ipc.close());
+  const status = JSON.stringify({ session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" });
+  // What the service side of that connection goes through, seen from the outside.
+  const seen = new Promise(resolve => ipc.on("connection", socket => {
+    const emit = socket.emit;
+    const report = { errors: [], handled: true };
+    socket.emit = (event, ...args) => {
+      if (event === "error") {
+        report.errors.push(args[0]?.code);
+        report.handled = socket.listenerCount("error") > 0;
+      }
+      return emit.call(socket, event, ...args);
+    };
+    socket.once("close", () => resolve(report));
+  }));
+  // The request goes out unread, the way nc leaves after its second of waiting.
+  const gone = openSocket(path);
+  gone.on("error", () => {});
+  gone.end(status, () => gone.destroy());
+  const report = await seen;
+  assert.equal(report.errors.length, 1, "The answer to the client that left did not fail");
+  assert.match(report.errors[0], /^E(PIPE|CONNRESET)$/);
+  assert.ok(report.handled, "The failed answer was not handled");
+  assert.match(await ask(path, status), /"decision":"block"/);
+});
+
+test("the retry line appears only while the retry is still ahead", t => {
+  const { send, write } = store(t);
+  const state = retryAt => write("UPDATE quota_state SET status='account_timeout', snapshot=NULL, retry_at=?", retryAt);
+  const lines = prompt => send(prompt).reason.split("\n");
+  // The attempt is running or late: no time can be promised for it.
+  state(Date.now());
+  assert.deepEqual(lines("квота статус"),
+    ["Контроль дневной квоты — ВКЛ", "⚠ Codex не ответил при проверке аккаунта.", "Статус — Работа без контроля бюджета"]);
+  assert.deepEqual(lines("quota status"),
+    ["Daily quota control — ON", "⚠ Codex account check timed out.", "Status — Working without budget checks"]);
+  state(Date.now() + 5_000);
+  assert.deepEqual(lines("квота статус"), ["Контроль дневной квоты — ВКЛ", "⚠ Codex не ответил при проверке аккаунта.",
+    "Повторное подключение через 5 с.", "Статус — Работа без контроля бюджета"]);
+  assert.deepEqual(lines("quota status"), ["Daily quota control — ON", "⚠ Codex account check timed out.",
+    "Retry in 5s.", "Status — Working without budget checks"]);
+});
+
+test("a tool answers unavailable when the store cannot be read", bounded, async t => {
+  const env = fixture(t);
+  const client = await connect(t, env);
+  await client.callTool({ name: "get_usage" });
+  const db = new DatabaseSync(join(env.HOME, ".codex-meter", "usage.sqlite"));
+  t.after(() => db.close());
+  // Another connection corrupts the stored reading.
+  db.prepare("UPDATE quota_state SET snapshot=?").run("{");
+  const storage = {
+    state: "unknown", canProceed: null, priority: null, overBudget: null,
+    reason: "storage", lastReadingAgeSeconds: null, retryAt: null,
+  };
+  const budget = await client.callTool({ name: "get_budget" });
+  assert.equal(budget.isError, undefined);
+  assert.deepEqual(budget.structuredContent, storage);
+  for (const name of ["get_usage", "get_usage_history"]) {
+    const result = await client.callTool({ name });
+    assert.equal(result.isError, true, name);
+    assert.deepEqual(result.structuredContent, storage, name);
+  }
+});
+
+test("a second stdio server next to the local service names the conflict", bounded, async t => {
+  const env = fixture(t);
+  await serviceFiles(env);
+  const duplicate = spawn(process.execPath, [join(root, "server.js")], { env, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  duplicate.stderr.on("data", chunk => { stderr += chunk; });
+  const [code] = await once(duplicate, "close");
+  assert.notEqual(code, 0);
+  assert.match(stderr, /This profile already uses the shared HTTP service\. Remove the duplicate stdio registration\./);
 });
