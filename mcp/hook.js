@@ -156,7 +156,8 @@ export function listenHook(mode, path) {
     socket.on("end", () => {
       try {
         const output = handleHook(mode, JSON.parse(body));
-        socket.end(output ? JSON.stringify(output) + "\n" : "");
+        // run.sh must tell a handled hook without output from a service that did not answer.
+        socket.end(output ? JSON.stringify(output) + "\n" : "null\n");
       } catch {
         socket.destroy();
       }

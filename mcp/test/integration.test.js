@@ -14,7 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createCodexClient, normalizeUsage, READ_TIMEOUT } from "../codex.js";
 import { startCollector } from "../collector.js";
 import { handleHook, listenHook } from "../hook.js";
-import { open, profileKey, query } from "../store.js";
+import { open, profileKey, query, record } from "../store.js";
 
 const root = join(import.meta.dirname, "..");
 const scope = createHash("sha256").update("workspace:user").digest("hex");
@@ -172,6 +172,16 @@ function statusLine(reply) {
   return reply.reason.split("\n").find(line => /^(?:Статус|Status) — /.test(line));
 }
 
+// The hook command of hooks.json with its exit status and output.
+function launch(env, kind, input) {
+  const { hooks } = JSON.parse(readFileSync(join(root, "hooks/hooks.json")));
+  const group = kind === "agent" ? hooks.PreToolUse[0] : hooks.UserPromptSubmit[0];
+  const child = spawnSync("sh", ["-c", group.hooks[0].command], {
+    env: { ...env, PLUGIN_ROOT: root }, input: JSON.stringify(input), encoding: "utf8",
+  });
+  return { status: child.status, stdout: child.stdout };
+}
+
 function publish(env, message) {
   const body = Buffer.from(JSON.stringify(message));
   const size = Buffer.alloc(4);
@@ -197,11 +207,17 @@ function store(t) {
     try { return db.prepare(sql).run(...args); } finally { db.close(); }
   };
   return {
-    file: join(HOME, ".codex-meter", "usage.sqlite"),
+    HOME, file: join(HOME, ".codex-meter", "usage.sqlite"),
     send: prompt => handleHook("prompt", { session_id: "A", hook_event_name: "UserPromptSubmit", prompt }),
     write,
   };
 }
+
+// The shape the collector stores: one weekly window observed the given number of seconds ago.
+const reading = seconds => JSON.stringify(normalizeUsage("user", {
+  accountId: "workspace", ordinaryUsageAllowed: true,
+  rateLimits: { primary: { usedPercent: 60, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 4 * 86400 } },
+}, Date.now() - seconds * 1000));
 
 test("MCP advertises only reads and shares the same budget with concurrent hooks", async t => {
   const env = fixture(t);
@@ -649,12 +665,6 @@ test("a broken store fails with an exact reply for status and the control comman
 
 test("status gives the age of the previous reading in seconds or minutes", t => {
   const { send, write } = store(t);
-  const now = Date.now();
-  // The shape the collector stores, observed the given number of seconds ago.
-  const reading = seconds => JSON.stringify(normalizeUsage("user", {
-    accountId: "workspace", ordinaryUsageAllowed: true,
-    rateLimits: { primary: { usedPercent: 60, windowDurationMins: 10080, resetsAt: Math.floor(now / 1000) + 4 * 86400 } },
-  }, now - seconds * 1000));
   // Control was released for this session while the account was known.
   write("INSERT INTO session_priority VALUES ('A', ?)", JSON.parse(reading(0)).scope);
   const show = (status, snapshot) => {
@@ -872,8 +882,13 @@ test("hooks use the service socket and fall back to a local launch when the serv
   const nc = existsSync("/usr/bin/nc");
   // Only macOS lets the service listen. There the hook needs no Node of its own.
   if (process.platform === "darwin" && nc) {
+    // No Node on the hook PATH: only the service can answer.
     const fast = await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", event);
     assert.equal(statusLine(fast), "Status — Work allowed");
+    // A hook with nothing to say is marked as handled, so it needs no Node either.
+    const quiet = launch({ ...env, PATH: "/usr/bin:/bin" }, "agent",
+      { session_id: "A", hook_event_name: "PreToolUse", tool_name: "spawn_agent" });
+    assert.deepEqual([quiet.status, quiet.stdout], [0, ""]);
   }
   // The socket files outlive the service, which exits without closing them. Where the service never
   // listened, a child that does the same leaves the file behind.
@@ -885,7 +900,7 @@ test("hooks use the service socket and fall back to a local launch when the serv
   }
   assert.ok(lstatSync(socket).isSocket());
   if (nc) {
-    // run.sh launches Node only when nc fails. A nc that succeeds without an answer swallows the command.
+    // A stale socket must not pass for an answered hook: nc fails here, and run.sh launches Node.
     assert.notEqual(spawnSync("/usr/bin/nc", ["-w", "1", "-U", socket], { input: "" }).status, 0);
   }
   const local = await hook(env, "prompt", event);
@@ -914,4 +929,52 @@ test("the local service refuses an invalid configuration or credentials and serv
   }
   const { url, headers } = await service(t, env);
   assert.equal((await fetch(new URL("/settings", url), { headers })).status, 404);
+});
+
+test("a service that accepts and stays silent sends the hook to a local launch", bounded, async t => {
+  if (!existsSync("/usr/bin/nc")) return t.diagnostic("/usr/bin/nc is missing: run.sh always launches Node here");
+  const { HOME } = store(t);
+  const dir = join(HOME, ".codex-meter", "service");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "profile"), join(HOME, ".codex") + "\n");
+  // A busy service keeps the connection and answers nothing within the second nc waits.
+  const connections = new Set();
+  const silent = createServer(connection => {
+    connections.add(connection);
+    connection.on("close", () => connections.delete(connection));
+    connection.on("error", () => {});
+    connection.resume();
+  });
+  await new Promise(resolve => silent.listen(join(dir, "prompt.sock"), resolve));
+  t.after(() => { for (const connection of connections) connection.destroy(); silent.close(); });
+  // nc may still report success. Only an answer counts.
+  const nc = spawnSync("/usr/bin/nc", ["-w", "1", "-U", join(dir, "prompt.sock")],
+    { input: '{"prompt":"quota status"}\n', encoding: "utf8" });
+  assert.equal(nc.stdout, "");
+  t.diagnostic("nc exits with status " + nc.status + " and no answer");
+  const reply = await hook({ HOME, CODEX_HOME: join(HOME, ".codex"), PATH: HOME + ":" + process.env.PATH },
+    "prompt", { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" });
+  assert.match(reply.reason, /⚠ Collector stopped\./);
+});
+
+test("the hook socket marks a handled hook that has nothing to say", bounded, async t => {
+  // A fresh reading with its history allows work, so the agent hook has nothing to add.
+  const { file, write } = store(t);
+  const snapshot = JSON.parse(reading(0));
+  write("UPDATE quota_state SET status='ready', snapshot=?", JSON.stringify(snapshot));
+  const db = open();
+  try { record(db, snapshot); } finally { db.close(); }
+  const path = join(dirname(file), "agent.sock");
+  const ipc = listenHook("agent", path);
+  await once(ipc, "listening");
+  t.after(() => ipc.close());
+  const output = await new Promise(resolve => {
+    const socket = openSocket(path);
+    let output = "";
+    socket.on("data", chunk => { output += chunk; });
+    socket.on("error", () => {});
+    socket.on("close", () => resolve(output));
+    socket.end(JSON.stringify({ session_id: "A", hook_event_name: "PreToolUse", tool_name: "spawn_agent" }));
+  });
+  assert.equal(output, "null\n");
 });
