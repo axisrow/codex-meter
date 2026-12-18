@@ -42,24 +42,52 @@ test("an upgrade replaces only the Meter transport, preserves plugin disabling a
 test("other TOML forms of the Meter are refused, not duplicated", () => {
   const connection = { port: 43210, headers: "/home/user/.codex-meter/service/headers.json" };
   const refusing = /Custom codex-meter configuration found\. Refusing to overwrite it\./;
-  // Each of them defines mcp_servers.codex-meter without its table header.
+  // Every valid way to define mcp_servers.codex-meter without the header the installer replaces.
   for (const source of [
     'mcp_servers.codex-meter.command = "node"\n',
     'mcp_servers."codex-meter".command = "node"\n',
-    '[mcp_servers]\ncodex-meter = { command = "node" }\n',
-    '[mcp_servers]\n"codex-meter" = { command = "node" }\n',
+    "[mcp_servers.'codex-meter'.env]\nTOKEN = \"x\"\n",
     'mcp_servers = { codex-meter = { command = "node" } }\n',
     'mcp_servers = { codex-meter.command = "node" }\n',
+    'mcp_servers = { other = { command = "x" }, codex-meter = { command = "node" } }\n',
+    '[mcp_servers]\ncodex-meter = { command = "node" }\n',
+    '[mcp_servers]\n"codex-meter" = { command = "node" }\n',
+    "[mcp_servers]\n'codex-meter'.command = \"node\"\n",
+    '["mcp_servers"."codex-meter"]\ncommand = "node"\n',
+    '["mcp_servers".\'codex-meter\']\n',
+    '[mcp_servers.codex-meter.env]\n',
+    '[mcp_servers.codex-meter.env]\nTOKEN = "x"\n',
+    '[[mcp_servers.codex-meter.env]]\nTOKEN = "x"\n',
   ]) {
     assert.throws(() => meterConfig(source, connection), refusing, source);
     assert.throws(() => meterConfig(source), refusing, source);
   }
-  // The same forms for other servers, a comment or another table are not the Meter.
+  // A header the installer recognizes is replaced, whichever quotes and spaces it uses.
+  for (const source of [
+    "[ mcp_servers . 'codex-meter' ]\ncommand = \"node\"\n",
+    "[mcp_servers.'codex-meter']\ncommand = \"node\"\n",
+  ]) {
+    const migrated = meterConfig(source, connection);
+    assert.match(migrated, /url = "http:\/\/127\.0\.0\.1:43210\/mcp"/, source);
+    assert.doesNotMatch(migrated, /command = "node"/, source);
+  }
+  // Other servers, a comment, another table, an empty table or a value that merely names it.
   for (const source of [
     'mcp_servers.other.command = "other"\n',
+    "'mcp_servers'.'other'.command = \"other\"\n",
+    '[mcp_servers]\n',
     '[mcp_servers]\nother = { command = "other" }\n',
+    '[mcp_servers]\ncodex-meter-other = { command = "other" }\n',
+    '[mcp_servers]\ncommand = "mcp_servers.codex-meter"\n',
+    '[mcp_servers]\nother.codex-meter = { command = "other" }\n',
+    // A quoted key with a dot is one name, not a path.
+    "'mcp_servers.codex-meter' = { command = \"node\" }\n",
+    '"mcp_servers.codex-meter" = { command = "node" }\n',
+    '[other.mcp_servers]\ncodex-meter = { command = "other" }\n',
     '# mcp_servers.codex-meter.command = "node"\n',
     '[plugins.codex-meter]\ncodex-meter = { enabled = true }\n',
+    // Invalid TOML, but not a reason to fail before anything was changed.
+    '[mcp_servers\ncommand = "other"\n',
   ]) {
     assert.match(meterConfig(source, connection), /\[mcp_servers\.codex-meter\]/, source);
     assert.equal(meterConfig(source), source, source);
@@ -212,6 +240,9 @@ test("installation refuses to touch an unmanaged or customized machine", async t
     [refused, {}, custom('mcp_servers.codex-meter.command = "node"\n')],
     [refused, {}, custom('[mcp_servers]\ncodex-meter = { command = "node" }\n')],
     [refused, {}, custom('mcp_servers = { codex-meter = { command = "node" } }\n')],
+    [refused, {}, custom('[mcp_servers]\ncodex-meter.command = "node"\n')],
+    [refused, {}, custom('mcp_servers = { other = { command = "x" }, codex-meter = { command = "node" } }\n')],
+    [refused, {}, custom("'mcp_servers'.'codex-meter'.command = \"node\"\n")],
   ]) {
     const m = machine(t);
     setup(m);

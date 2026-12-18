@@ -12,20 +12,29 @@ const root = import.meta.dirname;
 const read = file => existsSync(file) ? readFileSync(file, "utf8") : null;
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
-// Definitions of mcp_servers.codex-meter that do not use its table header: dotted keys, an inline
-// table under [mcp_servers], or an inline table at the root.
+// Every definition of mcp_servers.codex-meter that does not use the table header the installer
+// replaces: dotted keys, a quoted header, a sub-table or an inline table. TOML forbids defining a
+// table twice, so the connection cannot be added next to any of them.
 function otherDefinition(lines) {
-  const meter = String.raw`(?:codex-meter|"codex-meter"|'codex-meter')`;
-  const servers = String.raw`(?:mcp_servers|"mcp_servers")`;
-  const dotted = new RegExp(String.raw`^${servers}\s*\.\s*${meter}\s*[.=]`);
-  const inline = new RegExp(String.raw`^${meter}\s*=\s*\{`);
-  const atRoot = new RegExp(String.raw`^${servers}\s*=\s*\{[^}]*${meter}\s*[.=]`);
-  let table = "";
+  // The bare or quoted parts of a dotted key. A quoted part is taken whole, whatever it holds.
+  const parts = text => (text.match(/"[^"]*"|'[^']*'|[^.\s"#=]+/g) ?? [])
+    .map(part => part.replace(/^["']|["']$/g, ""));
+  const isMeter = path => path[0] === "mcp_servers" && path[1] === "codex-meter";
+  let table = [];
   for (const line of lines) {
     const text = line.trim();
     if (!text || text.startsWith("#")) continue;
-    if (text.startsWith("[")) table = /^\[\s*([^\]]*?)\s*\]/.exec(text)[1].replaceAll(/["']/g, "");
-    else if (dotted.test(text) || (table === "mcp_servers" && inline.test(text)) || (table === "" && atRoot.test(text))) return true;
+    const header = /^\[+\s*(.*?)\s*\]+/.exec(text);
+    if (header) {
+      table = parts(header[1]);
+      if (isMeter(table)) return true;
+      continue;
+    }
+    const key = parts(text.slice(0, text.indexOf("=")));
+    if (isMeter([...table, ...key])) return true;
+    // An inline mcp_servers table at the root may hold the Meter after other servers.
+    if (!table.length && key.length === 1 && key[0] === "mcp_servers" &&
+        /[{,]\s*(?:codex-meter|"codex-meter"|'codex-meter')\s*[.=]/.test(text)) return true;
   }
   return false;
 }
