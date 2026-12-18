@@ -38,7 +38,7 @@ export function serviceEnv(env, node, codex, profile) {
   return result;
 }
 
-async function freePort() {
+async function unusedPort() {
   const server = createServer().listen(0, "127.0.0.1");
   await once(server, "listening");
   const { port } = server.address();
@@ -69,28 +69,31 @@ function replace(file, content) {
   renameSync(temp, file);
 }
 
-export async function install(agent = label) {
-  if (process.platform !== "darwin") throw new Error("LaunchAgents require macOS. Use server.js for standalone stdio.");
-  const home = homedir();
+export async function install(agent = label, {
+  // Everything the installer touches outside its own files, replaceable in tests.
+  platform = process.platform, home = homedir(), env = process.env, source = root, freePort = unusedPort,
+  which = "/usr/bin/which", plutil = "/usr/bin/plutil", launchctl = "/bin/launchctl",
+} = {}) {
+  if (platform !== "darwin") throw new Error("LaunchAgents require macOS. Use server.js for standalone stdio.");
   const base = join(home, ".codex-meter");
-  const profile = resolve(process.env.CODEX_HOME || join(home, ".codex"));
+  const profile = resolve(env.CODEX_HOME || join(home, ".codex"));
   const service = join(base, "service");
   const plist = join(home, "Library/LaunchAgents", agent + ".plist");
   const global = join(profile, "config.toml");
-  const local = resolve(root, "../.codex/config.toml");
+  const local = resolve(source, "../.codex/config.toml");
   const settings = join(service, "service.json");
   const auth = join(service, "headers.json");
   const existing = JSON.parse(read(settings));
   if (existing && existing.env.CODEX_HOME !== profile) throw new Error("Meter already serves another Codex profile.");
   if (!existing && (existsSync(plist) || existsSync(service))) throw new Error("Unmanaged Meter installation found.");
-  const which = name => execFileSync("/usr/bin/which", [name], { encoding: "utf8" }).trim();
-  const codex = which("codex");
-  const candidate = which("node");
+  const find = name => execFileSync(which, [name], { encoding: "utf8" }).trim();
+  const codex = find("codex");
+  const candidate = find("node");
   const node = realpathSync(candidate) === realpathSync(process.execPath) ? candidate : process.execPath;
-  const env = serviceEnv(process.env, node, codex, profile);
+  const launchEnv = serviceEnv(env, node, codex, profile);
   const port = existing?.port ?? await freePort();
   const headers = JSON.parse(read(auth)) ?? { Authorization: "Bearer " + randomBytes(32).toString("hex") };
-  const manifest = execFileSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", "--", "-"], {
+  const manifest = execFileSync(plutil, ["-convert", "xml1", "-o", "-", "--", "-"], {
     encoding: "utf8",
     input: JSON.stringify({ Label: agent, ProgramArguments: [node, join(service, "server.js"), "--http"],
       EnvironmentVariables: { HOME: home }, KeepAlive: true, ThrottleInterval: 10 }),
@@ -109,8 +112,8 @@ export async function install(agent = label) {
   }
   const domain = "gui/" + process.getuid();
   const job = domain + "/" + agent;
-  const loaded = () => spawnSync("/bin/launchctl", ["print", job], { stdio: "ignore" }).status === 0;
-  const launch = (...args) => execFileSync("/bin/launchctl", args, { timeout: 20_000 });
+  const loaded = () => spawnSync(launchctl, ["print", job], { stdio: "ignore" }).status === 0;
+  const launch = (...args) => execFileSync(launchctl, args, { timeout: 20_000 });
   const running = loaded();
   if (running && !existing) throw new Error("LaunchAgent label in use.");
   for (const dir of [base, profile, dirname(plist)]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -120,9 +123,9 @@ export async function install(agent = label) {
   try {
     mkdirSync(next, { mode: 0o700 });
     for (const file of ["package.json", "node_modules", "budget.js", "codex.js", "collector.js", "hook.js", "server.js", "store.js"]) {
-      cpSync(join(root, file), join(next, file), { recursive: true });
+      cpSync(join(source, file), join(next, file), { recursive: true });
     }
-    replace(join(next, "service.json"), JSON.stringify({ port, codex, env }));
+    replace(join(next, "service.json"), JSON.stringify({ port, codex, env: launchEnv }));
     replace(join(next, "headers.json"), JSON.stringify(headers));
     replace(join(next, "profile"), profile + "\n");
     // bootout is asynchronous by default; reusing the label too soon fails with EIO.
