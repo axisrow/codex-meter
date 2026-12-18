@@ -1,17 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { createServer } from "node:net";
+import { connect as openSocket, createServer } from "node:net";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { createCodexClient, READ_TIMEOUT } from "../codex.js";
+import { createCodexClient, normalizeUsage, READ_TIMEOUT } from "../codex.js";
+import { startCollector } from "../collector.js";
+import { handleHook } from "../hook.js";
+import { open, profileKey, query } from "../store.js";
 
 const root = join(import.meta.dirname, "..");
 const scope = createHash("sha256").update("workspace:user").digest("hex");
@@ -90,7 +93,9 @@ async function connect(t, env) {
   return client;
 }
 
-async function service(t, env) {
+// The service files of a profile and a launcher for its daemon. settings and auth replace
+// service.json and headers.json.
+async function serviceFiles(env, { settings, auth } = {}) {
   const probe = createServer().listen(0, "127.0.0.1");
   await once(probe, "listening");
   const { port } = probe.address();
@@ -100,25 +105,32 @@ async function service(t, env) {
   const dir = join(env.HOME, ".codex-meter", "service");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, "profile"), env.CODEX_HOME + "\n");
-  writeFileSync(join(dir, "service.json"), JSON.stringify({ port, codex: join(env.HOME, "codex"), env }));
-  writeFileSync(join(dir, "headers.json"), JSON.stringify(headers));
+  writeFileSync(join(dir, "service.json"), JSON.stringify(settings ?? { port, codex: join(env.HOME, "codex"), env }));
+  writeFileSync(join(dir, "headers.json"), JSON.stringify(auth ?? headers));
   const launch = () => spawn(process.execPath, [join(root, "server.js"), "--http"], {
     env: { HOME: env.HOME }, stdio: ["ignore", "ignore", "pipe"],
   });
-  const daemon = launch();
+  return { dir, headers, launch, url };
+}
+
+// A running local service. prepare runs after its files are written and before it starts.
+async function service(t, env, overrides = {}, prepare) {
+  const files = await serviceFiles(env, overrides);
+  await prepare?.(files);
+  const daemon = files.launch();
   t.after(async () => { if (daemon.kill()) await once(daemon, "exit"); });
   const deadline = Date.now() + 20_000;
-  while (!await fetch(url).catch(() => null)) {
+  while (!await fetch(files.url).catch(() => null)) {
     assert.ok(Date.now() < deadline && daemon.exitCode === null, "Meter did not start");
     await wait(20);
   }
   async function connectClient() {
     const client = new Client({ name: "test", version: "1" });
-    await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
+    await client.connect(new StreamableHTTPClientTransport(files.url, { requestInit: { headers: files.headers } }));
     t.after(() => client.close());
     return client;
   }
-  return { connectClient, launch, url, headers };
+  return { ...files, connectClient, daemon };
 }
 
 // Only the fake App Server changes state. Neither hooks nor tool requests carry usage.
@@ -168,6 +180,27 @@ function publish(env, message) {
   assert.equal(r.status, 0, String(r.stderr));
   assert.equal(r.stdout["readUInt32" + endianness()](0), r.stdout.length - 4);
   return JSON.parse(r.stdout.subarray(4)).ok;
+}
+
+// The store of a profile in its own HOME. No collector or service is attached to it.
+function store(t) {
+  const HOME = mkdtempSync(join(tmpdir(), "quota-store-"));
+  const previous = process.env.HOME;
+  process.env.HOME = HOME;
+  const db = open();
+  // The one row a collector creates at its first start.
+  db.prepare("INSERT INTO quota_state(profile, status) VALUES (?, 'stopped')").run(profileKey());
+  db.close();
+  t.after(() => { process.env.HOME = previous; rmSync(HOME, { recursive: true, force: true }); });
+  const write = (sql, ...args) => {
+    const db = open();
+    try { return db.prepare(sql).run(...args); } finally { db.close(); }
+  };
+  return {
+    file: join(HOME, ".codex-meter", "usage.sqlite"),
+    send: prompt => handleHook("prompt", { session_id: "A", hook_event_name: "UserPromptSubmit", prompt }),
+    write,
+  };
 }
 
 test("MCP advertises only reads and shares the same budget with concurrent hooks", async t => {
@@ -505,11 +538,6 @@ test("ten HTTP clients share one Meter and App Server, including after the first
   const other = { ...env, CODEX_HOME: join(env.HOME, "unrelated-profile") };
   const outside = await hook(other, "prompt", { ...event, prompt: "quota status" });
   assert.doesNotMatch(outside.reason, /Weekly remaining|control — OFF/);
-  if (process.platform === "darwin") {
-    // The local service can handle a hook without launching Node on the hook PATH.
-    const fast = await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", { ...event, prompt: "quota status" });
-    assert.match(fast.reason, /control — OFF/);
-  }
   await clients[0].close();
   assert.equal((await read(clients[1])).observedAt, first.observedAt);
   const duplicate = launch();
@@ -554,4 +582,314 @@ test("a hung App Server is killed and the next read starts a new child", async t
   writeFileSync(join(env.HOME, "current"), JSON.stringify(env));
   writeFileSync(executable, fake);
   assert.equal((await client.read()).usage.windows[0].remainingPercent, 40);
+});
+
+test("status names every warning in the language of the command", t => {
+  const { send, write } = store(t);
+  const state = (status, snapshot = null) =>
+    write("UPDATE quota_state SET status=?, snapshot=?, retry_at=NULL", status, snapshot);
+  for (const [reason, ru, en] of [
+    ["not_started", "Пока нет измерений.", "No readings yet."],
+    ["loading", "Подключение к Codex.", "Connecting to Codex."],
+    ["stopped", "Сборщик остановлен.", "Collector stopped."],
+    ["stale", "Данные устарели.", "Reading expired."],
+    ["storage", "Хранилище недоступно.", "Local storage unavailable."],
+    ["codex_missing", "Codex CLI не найден.", "Codex CLI not found."],
+    ["sign_in", "Войдите в Codex.", "Sign in to Codex."],
+    ["account_timeout", "Codex не ответил при проверке аккаунта.", "Codex account check timed out."],
+    ["quota_timeout", "Codex не ответил при запросе лимитов.", "Codex quota check timed out."],
+    ["start_timeout", "Превышено время запуска Codex.", "Codex startup timed out."],
+    ["account_failed", "Не удалось проверить аккаунт.", "Account check failed."],
+    ["quota_failed", "Не удалось прочитать лимиты.", "Quota check failed."],
+    ["invalid_reply", "Неполные данные Codex.", "Incomplete Codex response."],
+    ["disconnected", "Соединение с Codex прервано.", "Codex disconnected."],
+    ["no_weekly_data", "Недельный лимит неизвестен.", "Weekly limit unknown."],
+    ["permission_unverified", "Доступность квоты не подтверждена.", "Quota availability unconfirmed."],
+    // A reason written by a newer collector.
+    ["newer_reason", "Codex недоступен.", "Codex unavailable."],
+  ]) {
+    state(reason);
+    assert.deepEqual(send("квота статус"), { decision: "block",
+      reason: "Контроль дневной квоты — ВКЛ\n⚠ " + ru + "\nСтатус — Работа без контроля бюджета" }, reason);
+    assert.deepEqual(send("quota status"), { decision: "block",
+      reason: "Daily quota control — ON\n⚠ " + en + "\nStatus — Working without budget checks" }, reason);
+    // Only a fresh reading of its account can release control. Enforcing it again works offline.
+    assert.deepEqual(send("квота выкл"), { decision: "block",
+      reason: "Контроль не изменён. Нет свежих данных аккаунта. Пока Meter недоступен, работа продолжается." }, reason);
+    assert.deepEqual(send("quota off"), { decision: "block",
+      reason: "Control unchanged. No fresh account data. Work continues while Meter is unavailable." }, reason);
+    assert.deepEqual(send("квота вкл"), { decision: "block",
+      reason: "Контроль дневной квоты включён для этой сессии." }, reason);
+    assert.deepEqual(send("quota on"), { decision: "block",
+      reason: "Daily quota control is on for this session." }, reason);
+  }
+  // A stored preference cannot be confirmed without a reading of its account.
+  state("sign_in");
+  write("INSERT INTO session_priority VALUES ('A', 'scope')");
+  assert.equal(send("квота статус").reason,
+    "Контроль дневной квоты — неизвестно\n⚠ Войдите в Codex.\nСтатус — Работа без контроля бюджета");
+  assert.equal(send("quota status").reason,
+    "Daily quota control — unknown\n⚠ Sign in to Codex.\nStatus — Working without budget checks");
+});
+
+test("a broken store fails with an exact reply for status and the control commands", t => {
+  const { file, send } = store(t);
+  writeFileSync(file, "not a database. ".repeat(512));
+  assert.deepEqual(send("квота статус"), { decision: "block",
+    reason: "Контроль дневной квоты — неизвестно\n⚠ Хранилище недоступно.\nСтатус — Работа без контроля бюджета" });
+  assert.deepEqual(send("quota status"), { decision: "block",
+    reason: "Daily quota control — unknown\n⚠ Local storage unavailable.\nStatus — Working without budget checks" });
+  for (const [prompt, reason] of [
+    ["квота вкл", "Контроль не изменён. Проверьте локальное хранилище."],
+    ["квота выкл", "Контроль не изменён. Проверьте локальное хранилище."],
+    ["quota on", "Control unchanged. Check local storage."],
+    ["quota off", "Control unchanged. Check local storage."],
+  ]) assert.deepEqual(send(prompt), { decision: "block", reason }, prompt);
+});
+
+test("status gives the age of the previous reading in seconds or minutes", t => {
+  const { send, write } = store(t);
+  const now = Date.now();
+  // The shape the collector stores, observed the given number of seconds ago.
+  const reading = seconds => JSON.stringify(normalizeUsage("user", {
+    accountId: "workspace", ordinaryUsageAllowed: true,
+    rateLimits: { primary: { usedPercent: 60, windowDurationMins: 10080, resetsAt: Math.floor(now / 1000) + 4 * 86400 } },
+  }, now - seconds * 1000));
+  // Control was released for this session while the account was known.
+  write("INSERT INTO session_priority VALUES ('A', ?)", JSON.parse(reading(0)).scope);
+  const show = (status, snapshot) => {
+    write("UPDATE quota_state SET status=?, snapshot=?, retry_at=NULL", status, snapshot);
+    return [send("квота статус"), send("quota status")].map(reply => reply.reason.split("\n"));
+  };
+  const tail = (lines, control, age, warning, status) => {
+    assert.equal(lines[0], control);
+    assert.equal(lines.at(-3), age);
+    assert.equal(lines.at(-2), warning);
+    assert.equal(lines.at(-1), status);
+  };
+  const [seconds, secondsEn] = show("account_timeout", reading(30));
+  assert.match(seconds.at(-3), /^Последние данные получены 3\d с назад\.$/);
+  assert.match(secondsEn.at(-3), /^Last reading 3\ds ago\.$/);
+  tail(seconds, "Контроль дневной квоты — ВЫКЛ", seconds.at(-3), "⚠ Codex не ответил при проверке аккаунта.",
+    "Статус — Работа без контроля бюджета");
+  tail(secondsEn, "Daily quota control — OFF", secondsEn.at(-3), "⚠ Codex account check timed out.",
+    "Status — Working without budget checks");
+  // A minute is the first age that is no longer given in seconds.
+  const [minute, minuteEn] = show("account_timeout", reading(60));
+  assert.equal(minute.at(-3), "Последние данные получены 1 мин назад.");
+  assert.equal(minuteEn.at(-3), "Last reading 1m ago.");
+  // A reading older than 90 seconds expires while the collector still reports it ready.
+  const [expired, expiredEn] = show("ready", reading(3600));
+  tail(expired, "Контроль дневной квоты — ВЫКЛ", "Последние данные получены 60 мин назад.", "⚠ Данные устарели.",
+    "Статус — Работа без контроля бюджета");
+  tail(expiredEn, "Daily quota control — OFF", "Last reading 60m ago.", "⚠ Reading expired.",
+    "Status — Working without budget checks");
+});
+
+test("the client names each Codex failure, and only a signed-out account hides the last reading", async t => {
+  const HOME = mkdtempSync(join(tmpdir(), "quota-client-"));
+  const previous = process.env.HOME;
+  process.env.HOME = HOME;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  // One fake App Server for every failure. Its mode file selects the answer to the next read.
+  writeFileSync(join(HOME, "mode"), "ok");
+  writeFileSync(join(HOME, "codex"), `#!/usr/bin/env node
+const { appendFileSync, readFileSync } = require("node:fs");
+const HOME = ${JSON.stringify(HOME)};
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  if (method === "initialized") return;
+  appendFileSync(HOME + "/calls", method + "\\n");
+  const stage = { initialize: "start", "account/read": "account", "account/rateLimits/read": "quota" }[method];
+  const mode = readFileSync(HOME + "/mode", "utf8").trim();
+  let result = {};
+  if (stage === "account") {
+    if (mode === "account_failed") return console.log(JSON.stringify({ id, error: { code: -32603, message: "private detail" } }));
+    result = { account: mode === "sign_in" ? null : { type: "chatgpt" }, userId: "user" };
+  } else if (stage === "quota") {
+    if (mode === "quota_failed") return console.log(JSON.stringify({ id, error: { code: -32000, message: "private detail" } }));
+    if (mode === "quota_timeout") return;
+    result = { accountId: "workspace", ordinaryUsageAllowed: true, rateLimits: { primary: {
+      usedPercent: 60, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 4 * 86400 } } };
+    // The child dies once the collector is idle again.
+    if (mode === "exit") return process.stdout.write(JSON.stringify({ id, result }) + "\\n",
+      () => setTimeout(() => process.exit(1), 50));
+  }
+  console.log(JSON.stringify({ id, result }));
+});
+`, { mode: 0o700 });
+  const mode = value => writeFileSync(join(HOME, "mode"), value);
+  const spawns = () => readFileSync(join(HOME, "calls"), "utf8").split("initialize\n").length - 1;
+  const db = open();
+  const collectors = [];
+  t.after(() => {
+    for (const collector of collectors) collector.stop();
+    db.close();
+    process.env.HOME = previous;
+    rmSync(HOME, { recursive: true, force: true });
+  });
+  const start = executable => {
+    const collector = startCollector(db, notify => createCodexClient(notify, executable));
+    collectors.push(collector);
+    return collector;
+  };
+  const collector = start(join(HOME, "codex"));
+  const state = () => query(db, "status", "a");
+  const show = prompt => handleHook("prompt", { session_id: "a", hook_event_name: "UserPromptSubmit", prompt }).reason;
+  // After a failure the next attempt waits for the backoff, after a success for a minute.
+  const quotaReads = () => readFileSync(join(HOME, "calls"), "utf8").split("account/rateLimits/read\n").length - 1;
+  // Real time passes while the mocked clock stands still.
+  const until = async condition => {
+    for (let i = 0; !condition(); i++) {
+      assert.ok(i < 50_000, "The fake App Server did not react in time");
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
+  const attempt = async (value, patience = 0) => {
+    const reads = quotaReads();
+    mode(value);
+    t.mock.timers.tick(60_000);
+    // The read timeout names the stage that is waiting when it fires.
+    if (patience) await until(() => quotaReads() > reads);
+    t.mock.timers.tick(patience);
+    await collector.pending;
+    return state();
+  };
+
+  await collector.pending;
+  assert.equal(state().canProceed, true);
+  for (const [value, reason, patience] of [
+    ["account_failed", "account_failed", 0],
+    ["quota_failed", "quota_failed", 0],
+    ["quota_timeout", "quota_timeout", READ_TIMEOUT],
+  ]) {
+    const failed = await attempt(value, patience);
+    assert.equal(failed.reason, reason, value);
+    assert.equal(failed.state, "unknown");
+    assert.equal(failed.canProceed, null);
+    assert.equal(failed.weeklyRemainingPercent, 40, value);
+    assert.doesNotMatch(JSON.stringify(failed), /private detail/);
+  }
+  const signedOut = await attempt("sign_in");
+  assert.equal(signedOut.reason, "sign_in");
+  assert.equal(signedOut.weeklyRemainingPercent, undefined);
+  assert.equal(signedOut.lastReadingAgeSeconds, null);
+  assert.equal(db.prepare("SELECT snapshot FROM quota_state").get().snapshot, null);
+
+  // The child dies between two reads. The next attempt starts a new one.
+  assert.equal((await attempt("exit")).canProceed, true);
+  await until(() => state().reason === "disconnected");
+  assert.equal(state().weeklyRemainingPercent, 40);
+  assert.equal(state().canProceed, null);
+  const before = spawns();
+  mode("ok");
+  t.mock.timers.tick(5000);
+  await collector.pending;
+  assert.equal(spawns(), before + 1);
+  assert.equal(state().canProceed, true);
+
+  collector.stop();
+  assert.equal(state().reason, "stopped");
+  assert.match(show("квота статус"), /⚠ Сборщик остановлен\./);
+  assert.match(show("quota status"), /⚠ Collector stopped\./);
+  const absent = start(join(HOME, "absent"));
+  await absent.pending;
+  assert.equal(state().reason, "codex_missing");
+  assert.match(show("квота статус"), /⚠ Codex CLI не найден\./);
+  assert.match(show("quota status"), /⚠ Codex CLI not found\./);
+});
+
+test("the hook socket answers one complete request and drops the rest", async t => {
+  const env = fixture(t);
+  const { connectClient, dir } = await service(t, env);
+  await (await connectClient()).callTool({ name: "get_usage" });
+  // One connection to the prompt socket, until one side closes it.
+  const exchange = (chunks, end = true) => new Promise(resolve => {
+    const socket = openSocket(join(dir, "prompt.sock"));
+    const started = Date.now();
+    let output = "";
+    socket.on("data", chunk => { output += chunk; });
+    socket.on("error", () => {});
+    socket.on("close", () => { clearTimeout(guard); resolve({ output, ms: Date.now() - started }); });
+    const guard = setTimeout(() => { output += "The service left the connection open"; socket.destroy(); }, 8000);
+    for (const chunk of chunks) socket.write(chunk);
+    if (end) socket.end();
+  });
+  const event = JSON.stringify({ session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" });
+  const answered = (await exchange([event])).output;
+  assert.match(answered, /"decision":"block"/);
+  const limit = 4 * 1024 * 1024;
+  // A request as large as the limit is still read.
+  assert.equal((await exchange([event + " ".repeat(limit - event.length)])).output, answered);
+  // A malformed request and one byte more are dropped without a reply.
+  assert.equal((await exchange(["{"])).output, "");
+  assert.equal((await exchange([event + " ".repeat(limit - event.length + 1)])).output, "");
+  // A connection that stops sending is closed after two seconds.
+  const idle = await exchange([event.slice(0, 9)], false);
+  assert.equal(idle.output, "");
+  assert.ok(idle.ms >= 1900, idle.ms + " ms");
+});
+
+test("a hook socket the service cannot use leaves HTTP and the standalone hook working", async t => {
+  const env = fixture(t);
+  const blocked = join(env.HOME, ".codex-meter", "service", "prompt.sock");
+  const { connectClient, daemon } = await service(t, env, {}, () => writeFileSync(blocked, "not a socket"));
+  let stderr = "";
+  daemon.stderr.on("data", chunk => { stderr += chunk; });
+  assert.equal((await (await connectClient()).callTool({ name: "get_usage" })).isError, undefined);
+  const reply = await hook(env, "prompt", { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" });
+  assert.match(reply.reason, /^Daily quota control — ON/);
+  assert.equal(readFileSync(blocked, "utf8"), "not a socket");
+  const deadline = Date.now() + 5000;
+  while (!stderr.includes("Local hook unavailable. Using standalone hook.")) {
+    assert.ok(Date.now() < deadline, stderr);
+    await wait(20);
+  }
+});
+
+test("hooks use the service socket and fall back to a local launch when the service is stopped", async t => {
+  const env = fixture(t);
+  const { connectClient, daemon, dir } = await service(t, env);
+  await (await connectClient()).callTool({ name: "get_usage" });
+  const event = { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" };
+  const nc = existsSync("/usr/bin/nc");
+  if (nc) {
+    // No Node on the hook PATH: only the service can answer.
+    const fast = await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", event);
+    assert.equal(statusLine(fast), "Status — Work allowed");
+  } else t.diagnostic("/usr/bin/nc is missing: run.sh always launches Node here");
+  // The socket files outlive the service.
+  await new Promise(resolve => { daemon.once("exit", resolve); daemon.kill(); });
+  const socket = join(dir, "prompt.sock");
+  assert.ok(lstatSync(socket).isSocket());
+  if (nc) {
+    // run.sh launches Node only when nc fails. A nc that succeeds without an answer swallows the command.
+    assert.notEqual(spawnSync("/usr/bin/nc", ["-w", "1", "-U", socket], { input: "" }).status, 0);
+  }
+  const local = await hook(env, "prompt", event);
+  assert.equal(statusLine(local), "Status — Working without budget checks");
+  assert.match(local.reason, /⚠ Collector stopped\./);
+});
+
+test("the local service refuses an invalid configuration or credentials and serves only /mcp", async t => {
+  const env = fixture(t);
+  for (const [settings, auth, message] of [
+    [{ port: "4321", codex: "/bin/codex", env }, undefined, "Invalid local service configuration"],
+    [{ port: 4321, codex: "codex", env }, undefined, "Invalid local service configuration"],
+    [undefined, { Authorization: "Bearer " + "X".repeat(63) }, "Invalid local credentials"],
+  ]) {
+    const { launch } = await serviceFiles(env, { settings, auth });
+    const daemon = launch();
+    let stderr = "";
+    let timer;
+    daemon.stderr.on("data", chunk => { stderr += chunk; });
+    const exited = await Promise.race([once(daemon, "close"), new Promise(resolve => { timer = setTimeout(() => resolve([]), 8000); })]);
+    clearTimeout(timer);
+    if (exited.length === 0) daemon.kill();
+    assert.equal(exited.length, 2, "The service kept running: " + message);
+    assert.notEqual(exited[0], 0, message);
+    assert.ok(stderr.includes(message), stderr);
+  }
+  const { url, headers } = await service(t, env);
+  assert.equal((await fetch(new URL("/settings", url), { headers })).status, 404);
 });
