@@ -94,6 +94,20 @@ test("other TOML forms of the Meter are refused, not duplicated", () => {
   }
 });
 
+test("a sub-table of the Meter next to its header is refused as custom configuration", () => {
+  const connection = { port: 43210, headers: "/home/user/.codex-meter/service/headers.json" };
+  const refusing = /Custom codex-meter configuration found\. Refusing to overwrite it\./;
+  // The same setting that refuses as a key of the section refuses as a sub-table, before or after it.
+  for (const source of [
+    '[mcp_servers.codex-meter]\nenv = { CODEX_HOME = "/work" }\n',
+    '[mcp_servers.codex-meter]\ncommand = "node"\n[mcp_servers.codex-meter.env]\nCODEX_HOME = "/work"\n',
+    '[mcp_servers.codex-meter.env]\nCODEX_HOME = "/work"\n[mcp_servers.codex-meter]\ncommand = "node"\n',
+  ]) {
+    assert.throws(() => meterConfig(source, connection), refusing, source);
+    assert.throws(() => meterConfig(source), refusing, source);
+  }
+});
+
 test("launchd gets the profile and proxy variables without copying other shell secrets", () => {
   const env = serviceEnv({ HTTP_PROXY: "local", all_proxy: "test", no_proxy: "localhost", PATH: ".", SECRET: "secret" },
     "/opt/bin/node", "/home/user/bin/codex", "/home/user/work");
@@ -243,6 +257,8 @@ test("installation refuses to touch an unmanaged or customized machine", async t
     [refused, {}, custom('[mcp_servers]\ncodex-meter.command = "node"\n')],
     [refused, {}, custom('mcp_servers = { other = { command = "x" }, codex-meter = { command = "node" } }\n')],
     [refused, {}, custom("'mcp_servers'.'codex-meter'.command = \"node\"\n")],
+    [refused, {}, custom('[mcp_servers.codex-meter]\ncommand = "node"\n[mcp_servers.codex-meter.env]\nCODEX_HOME = "/work"\n')],
+    [refused, {}, custom('[mcp_servers.codex-meter.env]\nCODEX_HOME = "/work"\n[mcp_servers.codex-meter]\ncommand = "node"\n')],
   ]) {
     const m = machine(t);
     setup(m);
