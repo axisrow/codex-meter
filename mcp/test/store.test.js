@@ -70,7 +70,7 @@ test("hooks keep reading while a writer holds the database", t => {
   writer.exec("BEGIN EXCLUSIVE");
   const reader = open({ readOnly: true });
   try {
-    assert.equal(query(reader, "get_budget", "session"), null);
+    assert.equal(query(reader, "get_budget", "session").reason, "not_started");
   } finally {
     reader.close();
   }
@@ -84,12 +84,12 @@ test("priority needs a live shared reading, while disabling works without one", 
     accountId: "workspace", ordinaryUsageAllowed: true,
     rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 604800 } },
   }, Date.now());
-  // A reading whose collector gave up its lease does not count.
-  db.prepare("INSERT INTO live_quota VALUES (?, ?, ?, 'ready', ?)").run(profileKey(), "owner", Date.now() - 1, JSON.stringify(sample));
+  // A snapshot retained during a failed refresh is only for display.
+  db.prepare("INSERT INTO quota_state VALUES (?, 'account_timeout', ?, NULL)").run(profileKey(), JSON.stringify(sample));
   assert.throws(() => setPriority("session", true), /Fresh account unavailable/);
   assert.equal(toggles(), 0);
   setPriority("session", false);
-  db.prepare("UPDATE live_quota SET lease_until=?").run(Date.now() + 10_000);
+  db.exec("UPDATE quota_state SET status='ready'");
   setPriority("session", true);
   assert.equal(toggles(), 1);
 });
@@ -105,6 +105,29 @@ test("a weekly reset reported later than the day's first reading does not end th
   record(db, reading(origin, first));
   const now = first * 1000 + 5_000;
   const later = reading(now - 15_000, first + 40);
-  db.prepare("INSERT INTO live_quota VALUES (?, ?, ?, 'ready', ?)").run(profileKey(), "owner", now + 10_000, JSON.stringify(later));
+  db.prepare("INSERT INTO quota_state VALUES (?, 'ready', ?, NULL)").run(profileKey(), JSON.stringify(later));
   assert.equal(query(db, "get_budget", "session", now).budgetUntil, new Date((first + 40) * 1000).toISOString());
+});
+
+test("a fresh reading past its budget boundary warns until the next reading", t => {
+  const db = store(t);
+  const origin = Date.now();
+  const reading = (at, resetsAt) => normalizeUsage("user", {
+    accountId: "workspace", ordinaryUsageAllowed: true,
+    rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt } },
+  }, at);
+  const reset = Math.floor(origin / 1000) + 4 * 86400;
+  // The day's first observation puts the boundary a day ahead.
+  record(db, reading(origin, reset));
+  const boundary = origin + day;
+  const latest = reading(boundary - 30_000, reset);
+  record(db, latest);
+  db.prepare("INSERT INTO quota_state VALUES (?, 'ready', ?, NULL)").run(profileKey(), JSON.stringify(latest));
+  // Past the boundary the reading is still fresh, but it no longer decides the budget.
+  const now = boundary + 5_000;
+  assert.deepEqual(query(db, "get_budget", "session", now), {
+    state: "unknown", canProceed: null, priority: null, overBudget: null,
+    reason: "stale", lastReadingAgeSeconds: 35, retryAt: null,
+  });
+  assert.deepEqual(query(db, "get_usage", "session", now), latest.usage);
 });

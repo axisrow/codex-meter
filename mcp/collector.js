@@ -1,114 +1,90 @@
-import { randomUUID } from "node:crypto";
-import { createCodexClient } from "./codex.js";
+import { createCodexClient, ReadError } from "./codex.js";
 import { budgetAt, profileKey, record } from "./store.js";
 
-const HEARTBEAT = 5_000;
-const LEASE = 3 * HEARTBEAT;
-const REFRESH = 60_000;
+const RETRY = [5_000, 15_000, 30_000, 60_000];
 
-// Each connected MCP competes for one renewable lease per Codex profile.
+// One collector per service, independent of the lifetime of any MCP client.
 export function startCollector(db, connect = createCodexClient) {
   const profile = profileKey();
-  const id = randomUUID();
-  let active = false;
-  let closed = false;
-  let pending = false;
-  let due = 0;
+  const mark = db.prepare(
+    "UPDATE quota_state SET status=?, retry_at=?, snapshot=CASE WHEN ? THEN NULL ELSE snapshot END WHERE profile=?"
+  );
+  db.prepare(
+    "INSERT INTO quota_state(profile,status) VALUES (?, 'loading') ON CONFLICT(profile) DO UPDATE SET status='loading', retry_at=NULL"
+  ).run(profile);
 
-  // An account change or a lost connection withdraws the last reading. A quota update only asks
-  // for an earlier refresh; the reading stays valid until the next one arrives.
-  const codex = connect(withdraw => {
-    if (active && !closed) {
+  let closed = false;
+  let pending;
+  let timer;
+  let failures = 0;
+  let due = 0;
+  const codex = connect(event => {
+    if (closed) return;
+    if (event === "disconnected") return failed(event);
+    if (event === "account") {
+      // Like failed(), the account change must not stop the service on a busy or unavailable file.
+      try { mark.run("loading", null, 1, profile); } catch {}
+    }
+    // read() already retries notifications received between the two RPC replies.
+    if (!pending) {
+      clearTimeout(timer);
       due = 0;
-      if (withdraw) mark("loading");
-      if (!pending) setImmediate(tick);
+      tick();
     }
   });
 
-  // Only the current owner may change its record; a former owner leaves its successor alone.
-  const owned = (set, ...values) =>
-    db.prepare(`UPDATE live_quota SET ${set} WHERE profile=? AND owner=?`).run(...values, profile, id);
-
-  function mark(status) {
-    try {
-      owned("status=?", status);
-    } catch {
-      // Stop extending the lease if we cannot invalidate a failed observation.
-      active = false;
-      codex.close();
-    }
-  }
-
-  function claim(now) {
-    const row = db.prepare("SELECT owner, lease_until FROM live_quota WHERE profile=?").get(profile);
-    // Allow for another contender taking a slightly later timestamp; recover after a clock rollback.
-    const future = now + 2 * LEASE;
-    if (row && row.lease_until > now && row.lease_until <= future) {
-      if (!active || row.owner !== id) return false;
-      return owned("lease_until=?", now + LEASE).changes === 1;
-    }
-    due = 0;
-    return db.prepare(
-      "INSERT INTO live_quota VALUES (?, ?, ?, 'loading', NULL) ON CONFLICT(profile) DO UPDATE SET " +
-      "owner=excluded.owner, lease_until=excluded.lease_until, status='loading', snapshot=NULL " +
-      "WHERE lease_until<=? OR lease_until>?"
-    ).run(profile, id, now + LEASE, now, future).changes === 1;
-  }
-
-  async function refresh(now) {
-    pending = true;
-    try {
-      const sample = await codex.read();
-      if (!active || closed) return;
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        // A former owner must never overwrite its successor, including in the shared history.
-        const written = db.prepare(
-          "UPDATE live_quota SET status='ready', snapshot=? WHERE profile=? AND owner=? AND lease_until>?"
-        ).run(JSON.stringify(sample), profile, id, Date.now());
-        if (written.changes) {
-          record(db, sample);
-          const { budgetUntil } = budgetAt(db, sample);
-          due = Math.min(now + REFRESH, budgetUntil ? Date.parse(budgetUntil) : Infinity,
-            ...sample.usage.windows.map(w => Date.parse(w.resetsAt)));
-        }
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    } catch {
-      if (active && !closed) {
-        due = now + REFRESH;
-        mark("failed");
-      }
-    } finally {
-      pending = false;
-    }
+  function schedule(when) {
+    due = when;
+    clearTimeout(timer);
+    // Recheck wall time after sleep, even if the monotonic timer stopped on suspend.
+    timer = setTimeout(tick, Math.min(5_000, Math.max(0, due - Date.now())));
   }
 
   function tick() {
-    if (closed) return;
-    const now = Date.now();
+    if (closed || pending) return;
+    if (Date.now() < due) return schedule(due);
+    pending = refresh().catch(error => {
+      if (!closed) failed(error instanceof ReadError ? error.message : "storage");
+    }).finally(() => { pending = undefined; });
+  }
+
+  function failed(reason) {
+    const next = Date.now() + RETRY[Math.min(failures++, RETRY.length - 1)];
     try {
-      active = claim(now);
+      mark.run(reason, next, Number(reason === "sign_in"), profile);
     } catch {
-      active = false;
+      // The next attempt must still run after a busy or unavailable SQLite file.
     }
-    if (!active) {
-      codex.close();
-      due = 0;
-    } else if (!pending && now >= due) {
-      void refresh(now);
+    schedule(next);
+  }
+
+  async function refresh() {
+    const sample = await codex.read();
+    if (closed) return;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      record(db, sample);
+      const { budgetUntil } = budgetAt(db, sample);
+      db.prepare("UPDATE quota_state SET status='ready', snapshot=?, retry_at=NULL WHERE profile=?")
+        .run(JSON.stringify(sample), profile);
+      db.exec("COMMIT");
+      failures = 0;
+      schedule(Math.min(Date.now() + 60_000, budgetUntil ? Date.parse(budgetUntil) : Infinity,
+        ...sample.usage.windows.map(w => Date.parse(w.resetsAt))));
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
     }
   }
 
-  const timer = setInterval(tick, HEARTBEAT);
   tick();
-  return () => {
-    closed = true;
-    clearInterval(timer);
-    codex.close();
-    if (active) owned("lease_until=0");
+  return {
+    get pending() { return pending; },
+    stop() {
+      closed = true;
+      clearTimeout(timer);
+      codex.close();
+      mark.run("stopped", null, 0, profile);
+    },
   };
 }

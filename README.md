@@ -143,7 +143,7 @@ unzip -t codex-meter-extension.zip
 
 # English
 
-The optional [read-only MCP server and Codex quota skill](mcp/README.md) check the shared budget with Chrome closed. Connect the extension for daily and per-model token totals.
+The optional [read-only MCP service](mcp/README.md) shares one quota reader across Codex sessions on macOS, even with Chrome closed. Connect the extension for daily and per-model token totals.
 
 `Codex Meter` is a local Chrome extension for the usage analytics page in ChatGPT settings. The current page combines Work, Codex, and other usage in one Usage history area. The extension adds an entry button and chart controls there, plus an in-page modal styled with the current ChatGPT theme for cycle Credits, Tokens, cache hit rate, projected weekly Credits, estimated value, and daily usage rows. The browser extension popup controls the in-page button, chart controls, default chart mode, and local snapshots.
 

@@ -32,22 +32,29 @@ export function normalizeUsage(userId, response, now) {
   };
 }
 
-// The MCP server waits a little longer than this for a cold profile's first reading.
 export const READ_TIMEOUT = 25_000;
 
+// Only these local codes cross the storage boundary. RPC errors may contain account details.
+export class ReadError extends Error {}
+
 // One read is in flight at a time. Notifications can also arrive between reads.
-export function createCodexClient(invalidate = () => {}) {
+export function createCodexClient(invalidate = () => {}, executable = "codex") {
   let child;
   let request;
   let nextId = 0;
   let revision = 0;
 
-  function close(reason = "Codex usage unavailable") {
-    invalidate(true);
-    request?.reject(new Error(reason));
+  function close(reason = "disconnected") {
+    request?.reject(new ReadError(reason));
     request = undefined;
     child?.kill("SIGKILL");
     child = undefined;
+  }
+
+  function disconnect(reason) {
+    const idle = !request;
+    close(reason);
+    if (idle) invalidate("disconnected");
   }
 
   function receive(line) {
@@ -55,39 +62,46 @@ export function createCodexClient(invalidate = () => {}) {
     try {
       message = JSON.parse(line);
     } catch {
-      close();
+      disconnect("invalid_reply");
       return;
     }
+    if (!message || typeof message !== "object") return disconnect("invalid_reply");
     if (message.method === "account/updated" || message.method === "account/rateLimits/updated") {
       revision++;
       // Only an account change can make the last reading describe someone else.
-      invalidate(message.method === "account/updated");
+      invalidate(message.method === "account/updated" ? "account" : "quota");
       return;
     }
     if (!request || message.id !== request.id) return;
-    if (message.error) return close();
+    if (message.error) {
+      const timedOut = /timed?\s*out/i.test(message.error.message);
+      return close(request.stage + (timedOut ? "_timeout" : "_failed"));
+    }
     request.resolve(message.result);
     request = undefined;
   }
 
   function call(method, params) {
     const id = ++nextId;
+    const stage = method === "initialize" ? "start" : method === "account/read" ? "account" : "quota";
     return new Promise((resolve, reject) => {
-      request = { id, resolve, reject };
+      request = { id, stage, resolve, reject };
       child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
     });
   }
 
   async function read() {
-    const timer = setTimeout(() => close("Codex quota timeout"), READ_TIMEOUT);
+    const timer = setTimeout(() => close((request?.stage ?? "start") + "_timeout"), READ_TIMEOUT);
     try {
       if (!child) {
         // The account reader should not load this project's own MCP configuration.
-        const proc = spawn("codex", ["app-server", "--stdio"], {
+        const proc = spawn(executable, ["app-server", "--stdio"], {
           cwd: homedir(), stdio: ["pipe", "pipe", "ignore"],
         });
         child = proc;
-        const disconnected = () => { if (child === proc) close(); };
+        const disconnected = error => {
+          if (child === proc) disconnect(error?.code === "ENOENT" ? "codex_missing" : "disconnected");
+        };
         proc.on("error", disconnected);
         proc.stdin.on("error", disconnected);
         const lines = createInterface({ input: proc.stdout });
@@ -95,7 +109,7 @@ export function createCodexClient(invalidate = () => {}) {
         lines.on("close", disconnected);
         lines.on("error", disconnected);
         await call("initialize", {
-          clientInfo: { name: "codex_meter", title: "Codex Meter", version: "0.1.0" },
+          clientInfo: { name: "codex_meter", title: "Codex Meter", version: "0.2.0" },
         });
         proc.stdin.write('{"method":"initialized"}\n');
       }
@@ -104,13 +118,13 @@ export function createCodexClient(invalidate = () => {}) {
       for (;;) {
         const before = revision;
         const account = await call("account/read", { refreshToken: false });
-        if (account.account?.type !== "chatgpt" || !account.userId) throw new Error("Unidentified Codex account");
+        if (account?.account?.type !== "chatgpt" || !account.userId) throw new ReadError("sign_in");
         const limits = await call("account/rateLimits/read", { excludeResetCreditDetails: true });
         if (before === revision) return normalizeUsage(account.userId, limits, Date.now());
       }
     } catch (error) {
       close();
-      throw error;
+      throw error instanceof ReadError ? error : new ReadError("invalid_reply");
     } finally {
       clearTimeout(timer);
     }
