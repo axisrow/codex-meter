@@ -124,10 +124,9 @@ if (process.argv[2] === "--http") {
   http.listen(port, "127.0.0.1", () => {
     Object.assign(process.env, env);
     collector = startCollector(db, notify => createCodexClient(notify, codex));
-    if (process.platform === "darwin") {
-      listenHook("prompt");
-      listenHook("agent");
-    }
+    // Private Unix sockets exist on every platform that runs the local service.
+    listenHook("prompt");
+    listenHook("agent");
   });
 } else {
   const profile = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
