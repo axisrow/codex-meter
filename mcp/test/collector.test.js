@@ -163,3 +163,44 @@ test("disconnects back off, and a wake past the scheduled time triggers one read
   assert.equal(query(db, "get_budget", "a").canProceed, true);
   collector.stop();
 });
+
+test("a locked store stops neither the account change nor the next attempt", async t => {
+  const db = fixture(t);
+  // Fail fast while another connection holds the write lock.
+  db.exec("PRAGMA busy_timeout=1");
+  const attempts = [];
+  let invalidate;
+  const collector = startCollector(db, callback => {
+    invalidate = callback;
+    return {
+      read: () => new Promise((resolve, reject) => attempts.push({ resolve, reject })),
+      close() {},
+    };
+  });
+  attempts[0].resolve(sample(Date.now()));
+  await collector.pending;
+  const writer = open();
+  try {
+    writer.exec("BEGIN EXCLUSIVE");
+    // Neither the status of the account change nor that of the failed read can be stored.
+    assert.doesNotThrow(() => invalidate("account"));
+    assert.equal(attempts.length, 2);
+    attempts[1].reject(new ReadError("account_timeout"));
+    await collector.pending;
+    // The next attempt is still scheduled.
+    t.mock.timers.tick(5000);
+    assert.equal(attempts.length, 3);
+    attempts[2].reject(new ReadError("account_timeout"));
+    await collector.pending;
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+  // Once the store is free, a reading lands again.
+  t.mock.timers.tick(60_000);
+  assert.equal(attempts.length, 4);
+  attempts[3].resolve(sample(Date.now()));
+  await collector.pending;
+  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  collector.stop();
+});

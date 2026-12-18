@@ -21,7 +21,10 @@ export function startCollector(db, connect = createCodexClient) {
   const codex = connect(event => {
     if (closed) return;
     if (event === "disconnected") return failed(event);
-    if (event === "account") mark.run("loading", null, 1, profile);
+    if (event === "account") {
+      // Like failed(), the account change must not stop the service on a busy or unavailable file.
+      try { mark.run("loading", null, 1, profile); } catch {}
+    }
     // read() already retries notifications received between the two RPC replies.
     if (!pending) {
       clearTimeout(timer);
