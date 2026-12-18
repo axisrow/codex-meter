@@ -12,11 +12,33 @@ const root = import.meta.dirname;
 const read = file => existsSync(file) ? readFileSync(file, "utf8") : null;
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
+// Definitions of mcp_servers.codex-meter that do not use its table header: dotted keys, an inline
+// table under [mcp_servers], or an inline table at the root.
+function otherDefinition(lines) {
+  const meter = String.raw`(?:codex-meter|"codex-meter"|'codex-meter')`;
+  const servers = String.raw`(?:mcp_servers|"mcp_servers")`;
+  const dotted = new RegExp(String.raw`^${servers}\s*\.\s*${meter}\s*[.=]`);
+  const inline = new RegExp(String.raw`^${meter}\s*=\s*\{`);
+  const atRoot = new RegExp(String.raw`^${servers}\s*=\s*\{[^}]*${meter}\s*[.=]`);
+  let table = "";
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text || text.startsWith("#")) continue;
+    if (text.startsWith("[")) table = /^\[\s*([^\]]*?)\s*\]/.exec(text)[1].replaceAll(/["']/g, "");
+    else if (dotted.test(text) || (table === "mcp_servers" && inline.test(text)) || (table === "" && atRoot.test(text))) return true;
+  }
+  return false;
+}
+
 export function meterConfig(source, connection) {
   const section = "[mcp_servers.codex-meter]";
   const lines = source.split("\n");
   const start = lines.findIndex(line => /^\s*\[\s*mcp_servers\s*\.\s*(?:codex-meter|"codex-meter"|'codex-meter')\s*\]\s*(?:#.*)?$/.test(line));
-  if (start < 0 && !connection) return source;
+  if (start < 0) {
+    // TOML forbids defining a table twice, so the connection cannot be added next to another form.
+    if (otherDefinition(lines)) throw new Error("Custom codex-meter configuration found. Refusing to overwrite it.");
+    if (!connection) return source;
+  }
   const replacement = connection ? [section, 'url = "http://127.0.0.1:' + connection.port + '/mcp"',
     "http_headers_helper = " + JSON.stringify("/bin/cat " + quote(connection.headers))] : [];
   if (start < 0) return source.trimEnd() + (source.trim() ? "\n\n" : "") + replacement.join("\n") + "\n";

@@ -39,6 +39,33 @@ test("an upgrade replaces only the Meter transport, preserves plugin disabling a
   assert.throws(() => meterConfig(old.replace("env_vars", "custom"), connection), /Refusing/);
 });
 
+test("other TOML forms of the Meter are refused, not duplicated", () => {
+  const connection = { port: 43210, headers: "/home/user/.codex-meter/service/headers.json" };
+  const refusing = /Custom codex-meter configuration found\. Refusing to overwrite it\./;
+  // Each of them defines mcp_servers.codex-meter without its table header.
+  for (const source of [
+    'mcp_servers.codex-meter.command = "node"\n',
+    'mcp_servers."codex-meter".command = "node"\n',
+    '[mcp_servers]\ncodex-meter = { command = "node" }\n',
+    '[mcp_servers]\n"codex-meter" = { command = "node" }\n',
+    'mcp_servers = { codex-meter = { command = "node" } }\n',
+    'mcp_servers = { codex-meter.command = "node" }\n',
+  ]) {
+    assert.throws(() => meterConfig(source, connection), refusing, source);
+    assert.throws(() => meterConfig(source), refusing, source);
+  }
+  // The same forms for other servers, a comment or another table are not the Meter.
+  for (const source of [
+    'mcp_servers.other.command = "other"\n',
+    '[mcp_servers]\nother = { command = "other" }\n',
+    '# mcp_servers.codex-meter.command = "node"\n',
+    '[plugins.codex-meter]\ncodex-meter = { enabled = true }\n',
+  ]) {
+    assert.match(meterConfig(source, connection), /\[mcp_servers\.codex-meter\]/, source);
+    assert.equal(meterConfig(source), source, source);
+  }
+});
+
 test("launchd gets the profile and proxy variables without copying other shell secrets", () => {
   const env = serviceEnv({ HTTP_PROXY: "local", all_proxy: "test", no_proxy: "localhost", PATH: ".", SECRET: "secret" },
     "/opt/bin/node", "/home/user/bin/codex", "/home/user/work");
@@ -171,15 +198,20 @@ test("installation refuses to touch an unmanaged or customized machine", async t
     mkdirSync(m.service, { recursive: true });
     writeFileSync(join(m.service, "service.json"), JSON.stringify({ env: { CODEX_HOME: profile } }));
   };
+  const refused = "Custom codex-meter configuration found. Refusing to overwrite it.";
+  const custom = source => m => {
+    mkdirSync(dirname(m.config), { recursive: true });
+    writeFileSync(m.config, source);
+  };
   for (const [message, overrides, setup] of [
     ["LaunchAgents require macOS. Use server.js for standalone stdio.", { platform: "linux" }, () => {}],
     ["Meter already serves another Codex profile.", {}, serviceOf("/users/someone/.codex")],
     ["Unmanaged Meter installation found.", {}, m => mkdirSync(m.service, { recursive: true })],
     ["LaunchAgent label in use.", {}, m => writeFileSync(join(m.work, "loaded"), "")],
-    ["Custom codex-meter configuration found. Refusing to overwrite it.", {}, m => {
-      mkdirSync(dirname(m.config), { recursive: true });
-      writeFileSync(m.config, '[mcp_servers.codex-meter]\ncommand = "node"\nenabled = false\n');
-    }],
+    [refused, {}, custom('[mcp_servers.codex-meter]\ncommand = "node"\nenabled = false\n')],
+    [refused, {}, custom('mcp_servers.codex-meter.command = "node"\n')],
+    [refused, {}, custom('[mcp_servers]\ncodex-meter = { command = "node" }\n')],
+    [refused, {}, custom('mcp_servers = { codex-meter = { command = "node" } }\n')],
   ]) {
     const m = machine(t);
     setup(m);
@@ -295,4 +327,13 @@ test("installation without Codex or Node on the PATH changes nothing", async t =
     assert.deepEqual(tree(m.home), before, missing);
     assert.deepEqual(m.agent(), [], missing);
   }
+});
+
+test("installation without node_modules in the checkout changes nothing", async t => {
+  const m = machine(t);
+  // A forgotten npm ci: the copy fails before anything is applied, and the error is raw.
+  rmSync(join(m.source, "node_modules"), { recursive: true });
+  await assert.rejects(install(label, { ...m.options, freePort: async () => 1 }), { code: "ENOENT" });
+  assert.deepEqual(tree(m.home).filter(line => !line.endsWith("/")), []);
+  assert.deepEqual(m.agent(), []);
 });
