@@ -204,3 +204,65 @@ test("a locked store stops neither the account change nor the next attempt", asy
   assert.equal(query(db, "get_budget", "a").canProceed, true);
   collector.stop();
 });
+
+// A collector whose readings end only when the test ends them.
+function manual(t) {
+  const db = fixture(t);
+  const attempts = [];
+  const collector = startCollector(db, () => ({
+    read: () => new Promise((resolve, reject) => attempts.push({ resolve, reject })),
+    close() {},
+  }));
+  // The next scheduled attempt succeeds with a fresh sample.
+  const land = async () => {
+    t.mock.timers.tick(60_000);
+    attempts.at(-1).resolve(sample(Date.now()));
+    await collector.pending;
+  };
+  return { attempts, collector, db, land };
+}
+
+test("a busy write fails the reading and leaves no transaction open", async t => {
+  const { collector, db, land } = manual(t);
+  await land();
+  const samples = () => db.prepare("SELECT count(*) AS n FROM samples").get().n;
+  const status = () => db.prepare("SELECT status FROM quota_state").get().status;
+  assert.equal(samples(), 1);
+  // Fail fast while another connection holds the write lock.
+  db.exec("PRAGMA busy_timeout=1");
+  const writer = open();
+  try {
+    writer.exec("BEGIN EXCLUSIVE");
+    await land();
+    // The reading could not even start its transaction. None stayed open, and the history is intact.
+    assert.equal(samples(), 1);
+    assert.equal(query(db, "get_budget", "a").canProceed, true);
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+  // The backoff brings the next reading once the lock is gone.
+  await land();
+  assert.equal(samples(), 2);
+  assert.equal(status(), "ready");
+  collector.stop();
+});
+
+test("a write that fails inside the reading transaction is rolled back", async t => {
+  const { collector, db, land } = manual(t);
+  await land();
+  const samples = () => db.prepare("SELECT count(*) AS n FROM samples").get().n;
+  const status = () => db.prepare("SELECT status FROM quota_state").get().status;
+  // The sample is already recorded when the status update fails in the same transaction.
+  db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON quota_state BEGIN SELECT RAISE(ABORT, 'storage is full'); END");
+  await land();
+  // The transaction rolled back as a whole: the sample went with the failed status.
+  assert.equal(samples(), 1);
+  // No transaction is left open on the connection.
+  assert.equal(query(db, "get_budget", "a").canProceed, true);
+  db.exec("DROP TRIGGER refuse");
+  await land();
+  assert.equal(samples(), 2);
+  assert.equal(status(), "ready");
+  collector.stop();
+});
