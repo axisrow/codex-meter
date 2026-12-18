@@ -686,7 +686,10 @@ test("status gives the age of the previous reading in seconds or minutes", t => 
     "Status — Working without budget checks");
 });
 
-test("the client names each Codex failure, and only a signed-out account hides the last reading", async t => {
+// A test of processes and sockets must fail, not hang the suite, when a platform behaves differently.
+const bounded = { timeout: 30_000 };
+
+test("the client names each Codex failure, and only a signed-out account hides the last reading", bounded, async t => {
   const HOME = mkdtempSync(join(tmpdir(), "quota-client-"));
   const previous = process.env.HOME;
   process.env.HOME = HOME;
@@ -799,7 +802,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   assert.match(show("quota status"), /⚠ Codex CLI not found\./);
 });
 
-test("the hook socket answers one complete request and drops the rest", async t => {
+test("the hook socket answers one complete request and drops the rest", bounded, async t => {
   // The listener of the local service, in this process on any platform.
   const { file } = store(t);
   const path = join(dirname(file), "prompt.sock");
@@ -833,7 +836,7 @@ test("the hook socket answers one complete request and drops the rest", async t 
   assert.ok(idle.ms >= 1900, idle.ms + " ms");
 });
 
-test("a hook socket the service cannot use leaves HTTP and the standalone hook working", async t => {
+test("a hook socket the service cannot use leaves HTTP and the standalone hook working", bounded, async t => {
   // The listener itself reports the failure instead of throwing, wherever the service runs it.
   const { file } = store(t);
   const blocked = join(dirname(file), "prompt.sock");
@@ -861,7 +864,7 @@ test("a hook socket the service cannot use leaves HTTP and the standalone hook w
   }
 });
 
-test("hooks use the service socket and fall back to a local launch when the service is stopped", async t => {
+test("hooks use the service socket and fall back to a local launch when the service is stopped", bounded, async t => {
   const env = fixture(t);
   const { connectClient, daemon, dir } = await service(t, env);
   await (await connectClient()).callTool({ name: "get_usage" });
@@ -872,10 +875,14 @@ test("hooks use the service socket and fall back to a local launch when the serv
     const fast = await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", event);
     assert.equal(statusLine(fast), "Status — Work allowed");
   }
-  // The socket files outlive the service. Elsewhere the file of a service that never ran stands in.
+  // The socket files outlive the service, which exits without closing them. Where the service never
+  // listened, a child that does the same leaves the file behind.
   await new Promise(resolve => { daemon.once("exit", resolve); daemon.kill(); });
   const socket = join(dir, "prompt.sock");
-  if (!existsSync(socket)) await new Promise(resolve => createServer().listen(socket, resolve).close());
+  if (!existsSync(socket)) {
+    spawnSync(process.execPath, ["-e",
+      "require('node:net').createServer().listen(process.argv[1], () => process.exit(0))", socket]);
+  }
   assert.ok(lstatSync(socket).isSocket());
   if (nc) {
     // run.sh launches Node only when nc fails. A nc that succeeds without an answer swallows the command.
@@ -886,7 +893,7 @@ test("hooks use the service socket and fall back to a local launch when the serv
   assert.match(local.reason, /⚠ Collector stopped\./);
 });
 
-test("the local service refuses an invalid configuration or credentials and serves only /mcp", async t => {
+test("the local service refuses an invalid configuration or credentials and serves only /mcp", bounded, async t => {
   const env = fixture(t);
   for (const [settings, auth, message] of [
     [{ port: "4321", codex: "/bin/codex", env }, undefined, "Invalid local service configuration"],
