@@ -79,7 +79,7 @@ case "$1" in bootstrap) touch ${stored("loaded")} ;; bootout) rm -f ${stored("lo
     plist: join(home, "Library/LaunchAgents", label + ".plist"),
     config: join(home, ".codex", "config.toml"),
     local: join(work, "plugin", ".codex", "config.toml"),
-    options: { home, env: {}, source, which: join(bin, "which"), plutil: join(bin, "plutil"), launchctl: join(bin, "launchctl") },
+    options: { platform: "darwin", home, env: {}, source, which: join(bin, "which"), plutil: join(bin, "plutil"), launchctl: join(bin, "launchctl") },
   };
 }
 
