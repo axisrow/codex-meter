@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { endianness, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
@@ -13,7 +13,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createCodexClient, normalizeUsage, READ_TIMEOUT } from "../codex.js";
 import { startCollector } from "../collector.js";
-import { handleHook } from "../hook.js";
+import { handleHook, listenHook } from "../hook.js";
 import { open, profileKey, query } from "../store.js";
 
 const root = join(import.meta.dirname, "..");
@@ -800,12 +800,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 });
 
 test("the hook socket answers one complete request and drops the rest", async t => {
-  const env = fixture(t);
-  const { connectClient, dir } = await service(t, env);
-  await (await connectClient()).callTool({ name: "get_usage" });
+  // The listener of the local service, in this process on any platform.
+  const { file } = store(t);
+  const path = join(dirname(file), "prompt.sock");
+  const ipc = listenHook("prompt", path);
+  await once(ipc, "listening");
+  t.after(() => ipc.close());
   // One connection to the prompt socket, until one side closes it.
   const exchange = (chunks, end = true) => new Promise(resolve => {
-    const socket = openSocket(join(dir, "prompt.sock"));
+    const socket = openSocket(path);
     const started = Date.now();
     let output = "";
     socket.on("data", chunk => { output += chunk; });
@@ -831,15 +834,26 @@ test("the hook socket answers one complete request and drops the rest", async t 
 });
 
 test("a hook socket the service cannot use leaves HTTP and the standalone hook working", async t => {
+  // The listener itself reports the failure instead of throwing, wherever the service runs it.
+  const { file } = store(t);
+  const blocked = join(dirname(file), "prompt.sock");
+  writeFileSync(blocked, "not a socket");
+  const reported = t.mock.method(console, "error", () => {});
+  listenHook("prompt", blocked).once("error", () => {}).close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reported.mock.calls.map(call => call.arguments), [["Local hook unavailable. Using standalone hook."]]);
+  assert.equal(readFileSync(blocked, "utf8"), "not a socket");
+  // Only macOS lets the service listen. There HTTP and the standalone hook take over.
+  if (process.platform !== "darwin") return;
   const env = fixture(t);
-  const blocked = join(env.HOME, ".codex-meter", "service", "prompt.sock");
-  const { connectClient, daemon } = await service(t, env, {}, () => writeFileSync(blocked, "not a socket"));
+  const socket = join(env.HOME, ".codex-meter", "service", "prompt.sock");
+  const { connectClient, daemon } = await service(t, env, {}, () => writeFileSync(socket, "not a socket"));
   let stderr = "";
   daemon.stderr.on("data", chunk => { stderr += chunk; });
   assert.equal((await (await connectClient()).callTool({ name: "get_usage" })).isError, undefined);
   const reply = await hook(env, "prompt", { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" });
   assert.match(reply.reason, /^Daily quota control — ON/);
-  assert.equal(readFileSync(blocked, "utf8"), "not a socket");
+  assert.equal(readFileSync(socket, "utf8"), "not a socket");
   const deadline = Date.now() + 5000;
   while (!stderr.includes("Local hook unavailable. Using standalone hook.")) {
     assert.ok(Date.now() < deadline, stderr);
@@ -853,14 +867,15 @@ test("hooks use the service socket and fall back to a local launch when the serv
   await (await connectClient()).callTool({ name: "get_usage" });
   const event = { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" };
   const nc = existsSync("/usr/bin/nc");
-  if (nc) {
-    // No Node on the hook PATH: only the service can answer.
+  // Only macOS lets the service listen. There the hook needs no Node of its own.
+  if (process.platform === "darwin" && nc) {
     const fast = await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", event);
     assert.equal(statusLine(fast), "Status — Work allowed");
-  } else t.diagnostic("/usr/bin/nc is missing: run.sh always launches Node here");
-  // The socket files outlive the service.
+  }
+  // The socket files outlive the service. Elsewhere the file of a service that never ran stands in.
   await new Promise(resolve => { daemon.once("exit", resolve); daemon.kill(); });
   const socket = join(dir, "prompt.sock");
+  if (!existsSync(socket)) await new Promise(resolve => createServer().listen(socket, resolve).close());
   assert.ok(lstatSync(socket).isSocket());
   if (nc) {
     // run.sh launches Node only when nc fails. A nc that succeeds without an answer swallows the command.

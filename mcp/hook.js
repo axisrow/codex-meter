@@ -1,3 +1,5 @@
+import { lstatSync, unlinkSync } from "node:fs";
+import { createServer } from "node:net";
 import { text } from "node:stream/consumers";
 import { open, query, setPriority, unavailable } from "./store.js";
 
@@ -135,6 +137,34 @@ export function handleHook(mode, input) {
     advice = "Pace exceeds the sustainable rate. Prioritize essential work, limit context and parallelism.";
   }
   return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: summary + ". " + advice } };
+}
+
+// Private Unix sockets only. HTTP clients cannot submit hooks or change session settings.
+// A listener that cannot bind reports it: the hooks then run as separate processes.
+export function listenHook(mode, path) {
+  if (Buffer.byteLength(path) >= 104) return;
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSocket()) unlinkSync(path);
+  const ipc = createServer({ allowHalfOpen: true }, socket => {
+    let body = "";
+    socket.setEncoding("utf8");
+    socket.setTimeout(2000, () => socket.destroy());
+    socket.on("error", () => socket.destroy());
+    socket.on("data", chunk => {
+      if (socket.bytesRead > 4 * 1024 * 1024) socket.destroy();
+      else body += chunk;
+    });
+    socket.on("end", () => {
+      try {
+        const output = handleHook(mode, JSON.parse(body));
+        socket.end(output ? JSON.stringify(output) + "\n" : "");
+      } catch {
+        socket.destroy();
+      }
+    });
+  });
+  ipc.on("error", () => console.error("Local hook unavailable. Using standalone hook."));
+  ipc.listen(path);
+  return ipc;
 }
 
 if (import.meta.main ?? import.meta.filename === process.argv[1]) {

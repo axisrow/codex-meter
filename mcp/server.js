@@ -1,16 +1,15 @@
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { createServer as createSocketServer } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { startCollector } from "./collector.js";
 import { createCodexClient } from "./codex.js";
-import { handleHook } from "./hook.js";
+import { handleHook, listenHook } from "./hook.js";
 import { open, query, unavailable } from "./store.js";
 
 const tools = {
@@ -60,33 +59,6 @@ function stop() {
 process.once("SIGTERM", stop);
 process.once("SIGINT", stop);
 
-// Private Unix sockets only. HTTP clients cannot submit hooks or change session settings.
-function listenHook(mode) {
-  const path = join(dir, mode + ".sock");
-  if (Buffer.byteLength(path) >= 104) return;
-  if (lstatSync(path, { throwIfNoEntry: false })?.isSocket()) unlinkSync(path);
-  const ipc = createSocketServer({ allowHalfOpen: true }, socket => {
-    let body = "";
-    socket.setEncoding("utf8");
-    socket.setTimeout(2000, () => socket.destroy());
-    socket.on("error", () => socket.destroy());
-    socket.on("data", chunk => {
-      if (socket.bytesRead > 4 * 1024 * 1024) socket.destroy();
-      else body += chunk;
-    });
-    socket.on("end", () => {
-      try {
-        const output = handleHook(mode, JSON.parse(body));
-        socket.end(output ? JSON.stringify(output) + "\n" : "");
-      } catch {
-        socket.destroy();
-      }
-    });
-  });
-  ipc.on("error", () => console.error("Local hook unavailable. Using standalone hook."));
-  ipc.listen(path);
-}
-
 if (process.argv[2] === "--http") {
   process.umask(0o077);
   const { port, codex, env } = JSON.parse(readFileSync(settings, "utf8"));
@@ -124,9 +96,12 @@ if (process.argv[2] === "--http") {
   http.listen(port, "127.0.0.1", () => {
     Object.assign(process.env, env);
     collector = startCollector(db, notify => createCodexClient(notify, codex));
-    // Private Unix sockets exist on every platform that runs the local service.
-    listenHook("prompt");
-    listenHook("agent");
+    // Linux nc keeps its side of the connection open after stdin ends, so the hook would never
+    // get an answer there. The hooks run locally instead.
+    if (process.platform === "darwin") {
+      listenHook("prompt", join(dir, "prompt.sock"));
+      listenHook("agent", join(dir, "agent.sock"));
+    }
   });
 } else {
   const profile = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
