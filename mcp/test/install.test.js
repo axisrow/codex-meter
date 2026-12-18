@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -61,9 +62,10 @@ function machine(t) {
   }
   const stored = name => JSON.stringify(join(work, name));
   const tool = (name, script) => writeFileSync(join(bin, name), "#!/bin/sh\n" + script, { mode: 0o700 });
-  // The path of Node can change between installations.
+  // The path of each program can change or disappear between installations.
   writeFileSync(join(work, "node"), process.execPath);
-  tool("which", `case "$1" in codex) echo /opt/codex/bin/codex ;; node) cat ${stored("node")} ;; esac\n`);
+  writeFileSync(join(work, "codex"), "/opt/codex/bin/codex");
+  tool("which", `case "$1" in codex) cat ${stored("codex")} 2>/dev/null || exit 1 ;; node) cat ${stored("node")} 2>/dev/null || exit 1 ;; *) exit 1 ;; esac\n`);
   // Like plutil, it returns the same text for the same manifest.
   tool("plutil", "cat\n");
   // The agent counts as loaded while the marker exists.
@@ -73,8 +75,10 @@ case "$1" in bootstrap) touch ${stored("loaded")} ;; bootout) rm -f ${stored("lo
   const log = name => existsSync(join(work, name)) ? readFileSync(join(work, name), "utf8").trim().split("\n") : [];
   // What the installer did to the agent, without its read-only status queries.
   const agent = () => log("launchctl").filter(line => !line.startsWith("print "));
+  // The installer reports its result on stdout.
+  const printed = t.mock.method(console, "log", () => {});
   return {
-    work, home, source, agent,
+    work, home, source, agent, printed,
     service: join(home, ".codex-meter", "service"),
     plist: join(home, "Library/LaunchAgents", label + ".plist"),
     config: join(home, ".codex", "config.toml"),
@@ -138,6 +142,7 @@ test("installation writes the service, the agent and the client configuration", 
     'http_headers_helper = "/bin/cat \'' + join(m.service, "headers.json") + '\'"\n');
   assert.deepEqual(m.agent(), ["bootstrap " + domain + " " + m.plist]);
   assert.deepEqual(readdirSync(join(m.home, ".codex-meter")), ["service"]);
+  assert.deepEqual(m.printed.mock.calls.map(call => call.arguments), [["Codex Meter ready on 127.0.0.1:" + port]]);
 });
 
 test("a repeated installation keeps the port and the token and rewrites nothing", async t => {
@@ -238,4 +243,56 @@ test("a failed upgrade restores the previous service, files and agent", async t 
   assert.equal(readFileSync(m.local, "utf8"), "# edited while installing\n");
   assert.ok(existsSync(stale));
   assert.deepEqual(m.agent().slice(-2), restarted);
+});
+
+test("a failed first installation leaves the machine as it was, and the next one succeeds", async t => {
+  const m = machine(t);
+  const first = await meter(t);
+  // The user's own configuration.
+  mkdirSync(dirname(m.config), { recursive: true });
+  writeFileSync(m.config, '[mcp_servers.other]\ncommand = "other"\n');
+  // Only files count: the directories the installer created may stay, empty.
+  const files = () => tree(m.home).filter(line => !line.endsWith("/"));
+  const before = files();
+  t.mock.timers.enable({ apis: ["Date"] });
+  await new Promise(resolve => first.server.close(resolve));
+  const unanswered = install(label, { ...m.options, freePort: async () => first.port });
+  await until(() => m.agent().length === 1);
+  assert.ok(existsSync(m.plist) && existsSync(m.service));
+  t.mock.timers.setTime(Date.now() + 31_000);
+  await assert.rejects(unanswered, { message: "The new Meter did not answer the local MCP handshake." });
+  assert.deepEqual(files(), before);
+  assert.deepEqual(m.agent(), ["bootstrap " + domain + " " + m.plist, "bootout --wait " + job]);
+  assert.ok(!existsSync(join(m.work, "loaded")));
+  const again = await meter(t);
+  await install(label, { ...m.options, freePort: async () => again.port });
+  assert.ok(existsSync(m.plist) && existsSync(m.service));
+  assert.equal(m.agent().at(-1), "bootstrap " + domain + " " + m.plist);
+});
+
+test("an installation after the agent was booted out boots a new agent", async t => {
+  const m = machine(t);
+  const { port } = await meter(t);
+  const options = { ...m.options, freePort: async () => port };
+  await install(label, options);
+  writeFileSync(join(m.service, "stale"), "");
+  // The README has the user boot the agent out before updating.
+  assert.equal(spawnSync(m.options.launchctl, ["bootout", job]).status, 0);
+  const before = m.agent().length;
+  await install(label, options);
+  assert.deepEqual(m.agent().slice(before), ["bootstrap " + domain + " " + m.plist]);
+  assert.ok(!existsSync(join(m.service, "stale")));
+  assert.ok(existsSync(join(m.work, "loaded")));
+});
+
+test("installation without Codex or Node on the PATH changes nothing", async t => {
+  for (const missing of ["codex", "node"]) {
+    const m = machine(t);
+    rmSync(join(m.work, missing));
+    const before = tree(m.home);
+    // which fails, and the installer passes its raw error on.
+    await assert.rejects(install(label, { ...m.options, freePort: async () => 1 }), /Command failed/, missing);
+    assert.deepEqual(tree(m.home), before, missing);
+    assert.deepEqual(m.agent(), [], missing);
+  }
 });
