@@ -173,13 +173,32 @@ function statusLine(reply) {
 }
 
 // The hook command of hooks.json with its exit status and output.
-function launch(env, kind, input) {
+function hookCommand(env, kind, input) {
   const { hooks } = JSON.parse(readFileSync(join(root, "hooks/hooks.json")));
   const group = kind === "agent" ? hooks.PreToolUse[0] : hooks.UserPromptSubmit[0];
   const child = spawnSync("sh", ["-c", group.hooks[0].command], {
     env: { ...env, PLUGIN_ROOT: root }, input: JSON.stringify(input), encoding: "utf8",
   });
   return { status: child.status, stdout: child.stdout };
+}
+
+// A child that listens on a Unix socket and exits without closing it leaves the file behind,
+// the way a service does when it stops.
+function leaveSocket(path) {
+  spawnSync(process.execPath, ["-e",
+    "require('node:net').createServer().listen(process.argv[1], () => process.exit(0))", path]);
+}
+
+// One request over a hook socket, and everything that comes back.
+function ask(path, input) {
+  return new Promise(resolve => {
+    const socket = openSocket(path);
+    let output = "";
+    socket.on("data", chunk => { output += chunk; });
+    socket.on("error", () => {});
+    socket.on("close", () => resolve(output));
+    socket.end(input);
+  });
 }
 
 function publish(env, message) {
@@ -876,7 +895,7 @@ test("a hook socket the service cannot use leaves HTTP and the standalone hook w
 
 test("hooks use the service socket and fall back to a local launch when the service is stopped", bounded, async t => {
   const env = fixture(t);
-  const { connectClient, daemon, dir } = await service(t, env);
+  const { connectClient, daemon, dir, launch, url } = await service(t, env);
   await (await connectClient()).callTool({ name: "get_usage" });
   const event = { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" };
   const nc = existsSync("/usr/bin/nc");
@@ -886,7 +905,7 @@ test("hooks use the service socket and fall back to a local launch when the serv
     const fast = await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", event);
     assert.equal(statusLine(fast), "Status — Work allowed");
     // A hook with nothing to say is marked as handled, so it needs no Node either.
-    const quiet = launch({ ...env, PATH: "/usr/bin:/bin" }, "agent",
+    const quiet = hookCommand({ ...env, PATH: "/usr/bin:/bin" }, "agent",
       { session_id: "A", hook_event_name: "PreToolUse", tool_name: "spawn_agent" });
     assert.deepEqual([quiet.status, quiet.stdout], [0, ""]);
   }
@@ -894,10 +913,7 @@ test("hooks use the service socket and fall back to a local launch when the serv
   // listened, a child that does the same leaves the file behind.
   await new Promise(resolve => { daemon.once("exit", resolve); daemon.kill(); });
   const socket = join(dir, "prompt.sock");
-  if (!existsSync(socket)) {
-    spawnSync(process.execPath, ["-e",
-      "require('node:net').createServer().listen(process.argv[1], () => process.exit(0))", socket]);
-  }
+  if (!existsSync(socket)) leaveSocket(socket);
   assert.ok(lstatSync(socket).isSocket());
   if (nc) {
     // A stale socket must not pass for an answered hook: nc fails here, and run.sh launches Node.
@@ -906,6 +922,30 @@ test("hooks use the service socket and fall back to a local launch when the serv
   const local = await hook(env, "prompt", event);
   assert.equal(statusLine(local), "Status — Working without budget checks");
   assert.match(local.reason, /⚠ Collector stopped\./);
+  if (process.platform === "darwin" && nc) {
+    // The service starts again over the socket files it left behind.
+    const restarted = launch();
+    t.after(async () => { if (restarted.kill()) await once(restarted, "exit"); });
+    const deadline = Date.now() + 20_000;
+    while (!await fetch(url).catch(() => null)) {
+      assert.ok(Date.now() < deadline && restarted.exitCode === null, "Meter did not start again");
+      await wait(20);
+    }
+    await (await connectClient()).callTool({ name: "get_usage" });
+    assert.equal(statusLine(await hook({ ...env, PATH: "/usr/bin:/bin" }, "prompt", event)), "Status — Work allowed");
+  }
+});
+
+test("the hook socket replaces the file a previous service left", bounded, async t => {
+  const { file } = store(t);
+  const path = join(dirname(file), "prompt.sock");
+  leaveSocket(path);
+  assert.ok(lstatSync(path).isSocket());
+  const ipc = listenHook("prompt", path);
+  await new Promise((resolve, reject) => { ipc.once("listening", resolve); ipc.once("error", reject); });
+  t.after(() => ipc.close());
+  const status = { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" };
+  assert.match(await ask(path, JSON.stringify(status)), /"decision":"block"/);
 });
 
 test("the local service refuses an invalid configuration or credentials and serves only /mcp", bounded, async t => {
@@ -968,13 +1008,6 @@ test("the hook socket marks a handled hook that has nothing to say", bounded, as
   const ipc = listenHook("agent", path);
   await once(ipc, "listening");
   t.after(() => ipc.close());
-  const output = await new Promise(resolve => {
-    const socket = openSocket(path);
-    let output = "";
-    socket.on("data", chunk => { output += chunk; });
-    socket.on("error", () => {});
-    socket.on("close", () => resolve(output));
-    socket.end(JSON.stringify({ session_id: "A", hook_event_name: "PreToolUse", tool_name: "spawn_agent" }));
-  });
-  assert.equal(output, "null\n");
+  const event = { session_id: "A", hook_event_name: "PreToolUse", tool_name: "spawn_agent" };
+  assert.equal(await ask(path, JSON.stringify(event)), "null\n");
 });
