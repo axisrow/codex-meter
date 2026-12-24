@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeUsage } from "../codex.js";
-import { decision, open, profileKey, query, record, setPriority } from "../store.js";
+import { decision, open, profileKey, query, record, setQuotaControl } from "../store.js";
 
 const hour = 3_600_000, day = 24 * hour;
 
@@ -37,6 +37,8 @@ test("a delayed reading uses the newer evidence and never reopens a spent budget
   assert.equal(check(origin + 2 * hour, 29).state, "paused");
   const delayed = check(origin + hour, 35);
   assert.equal(delayed.state, "paused");
+  assert.equal(delayed.observedAt, new Date(origin + 2 * hour).toISOString());
+  assert.equal(delayed.weeklyRemainingPercent, 29);
   assert.equal(delayed.remainingPoints, 0);
 
   // Priority follows the newest evidence and never a late reading.
@@ -79,18 +81,21 @@ test("hooks keep reading while a writer holds the database", t => {
 test("priority needs a live shared reading, while disabling works without one", t => {
   const db = store(t);
   const toggles = () => db.prepare("SELECT count(*) AS n FROM session_priority").get().n;
-  assert.throws(() => setPriority("session", true), /Fresh account unavailable/);
+  assert.throws(() => setQuotaControl("session", "off"), /Fresh account unavailable/);
+  assert.throws(() => setQuotaControl("session", 20), /Fresh account unavailable/);
   const sample = normalizeUsage("user", {
     accountId: "workspace", ordinaryUsageAllowed: true,
     rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 604800 } },
   }, Date.now());
   // A snapshot retained during a failed refresh is only for display.
   db.prepare("INSERT INTO quota_state VALUES (?, 'account_timeout', ?, NULL)").run(profileKey(), JSON.stringify(sample));
-  assert.throws(() => setPriority("session", true), /Fresh account unavailable/);
+  assert.throws(() => setQuotaControl("session", "off"), /Fresh account unavailable/);
+  assert.throws(() => setQuotaControl("session", 100), /Fresh account unavailable/);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM session_pace").get().n, 0);
   assert.equal(toggles(), 0);
-  setPriority("session", false);
+  setQuotaControl("session", "on");
   db.exec("UPDATE quota_state SET status='ready'");
-  setPriority("session", true);
+  setQuotaControl("session", "off");
   assert.equal(toggles(), 1);
 });
 

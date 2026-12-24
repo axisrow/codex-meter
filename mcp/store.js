@@ -21,6 +21,8 @@ export function open({ readOnly = false } = {}) {
     "CREATE TABLE IF NOT EXISTS samples (scope TEXT, at INTEGER, until INTEGER, remaining REAL, PRIMARY KEY(scope, at));" +
     "CREATE TABLE IF NOT EXISTS browser (scope TEXT PRIMARY KEY, at INTEGER, report TEXT);" +
     "CREATE TABLE IF NOT EXISTS session_priority (session TEXT PRIMARY KEY, scope TEXT NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS session_pace (session TEXT NOT NULL, scope TEXT NOT NULL, " +
+    "points INTEGER NOT NULL CHECK(points BETWEEN 1 AND 100), PRIMARY KEY(session, scope));" +
     "CREATE TABLE IF NOT EXISTS blocks (scope TEXT, at INTEGER, PRIMARY KEY(scope, at))"
   );
   return db;
@@ -81,34 +83,36 @@ export function record(db, { scope, usage }) {
 }
 
 // The budget of a sample, from the observations that share its weekly window.
-export function budgetAt(db, { scope, usage }) {
+export function budgetAt(db, { scope, usage }, paceLimitPoints) {
   const weekly = usage.windows.find(w => w.minutes === 10080);
   // Keep newer evidence, even when a delayed sample is processed out of order.
   const rows = weekly ? db.prepare(
     "SELECT at, until, remaining FROM samples WHERE scope=? AND until>? AND abs(until-?)<=60000 ORDER BY at"
   ).all(scope, Date.parse(usage.observedAt), Date.parse(weekly.resetsAt)) : [];
-  return budget(usage, rows);
+  return budget(usage, rows, paceLimitPoints);
 }
 
 export function decision(db, sample, sessionId, now = Date.now()) {
   const { scope, usage } = sample;
-  const result = budgetAt(db, sample);
+  const limit = sessionId ? db.prepare("SELECT points FROM session_pace WHERE session=? AND scope=?")
+    .get(sessionId, scope)?.points : undefined;
+  const result = budgetAt(db, sample, limit);
   const at = Date.parse(usage.observedAt);
   const priority = sessionId ? Boolean(db.prepare(
     "SELECT 1 FROM session_priority WHERE session=? AND scope=?"
   ).get(sessionId, scope)) : null;
   const blockedSince = db.prepare("SELECT 1 FROM blocks WHERE scope=? AND at>? LIMIT 1").get(scope, at);
   result.priority = priority;
-  result.overBudget = result.remainingPoints == null ? null : result.remainingPoints === 0;
-  if (priority && result.reason === "daily_budget" && usage.allowed == null) {
+  result.overBudget ??= null;
+  if (priority && result.reason === "pace_limit" && usage.allowed == null) {
     result.state = "unknown";
     result.reason = "permission_unverified";
   }
   result.canProceed = false;
   if (!blockedSince && result.state === "unknown") result.canProceed = null;
   if (usage.allowed === true && !blockedSince && now < Date.parse(result.budgetUntil)) {
-    // When the client omits the session ID the prompt hook decides the daily exception.
-    result.canProceed = result.reason === "daily_budget" ? priority : result.state !== "paused";
+    // When the client omits the session ID the prompt hook decides the exception.
+    result.canProceed = result.reason === "pace_limit" ? priority : result.state !== "paused";
   }
   return result;
 }
@@ -155,17 +159,25 @@ export function query(db, tool, sessionId, now = Date.now()) {
 }
 
 // Only the user's local prompt hook can change a session's preference.
-export function setPriority(sessionId, enabled) {
+export function setQuotaControl(sessionId, value) {
   if (!sessionId) throw new Error("Missing session");
+  if (value !== "on" && value !== "off" && !(Number.isInteger(value) && value >= 1 && value <= 100)) {
+    throw new RangeError("Invalid pace limit");
+  }
   const db = open();
   try {
     db.exec("BEGIN IMMEDIATE");
-    if (enabled) {
+    if (value === "on") {
+      db.prepare("DELETE FROM session_priority WHERE session=?").run(sessionId);
+    } else {
       const { sample, reason } = current(db, Date.now());
       if (reason) throw new Error("Fresh account unavailable");
-      db.prepare("INSERT OR REPLACE INTO session_priority VALUES (?, ?)").run(sessionId, sample.scope);
-    } else {
-      db.prepare("DELETE FROM session_priority WHERE session=?").run(sessionId);
+      if (value === "off") {
+        db.prepare("INSERT OR REPLACE INTO session_priority VALUES (?, ?)").run(sessionId, sample.scope);
+      } else {
+        db.prepare("INSERT OR REPLACE INTO session_pace VALUES (?, ?, ?)").run(sessionId, sample.scope, value);
+        db.prepare("DELETE FROM session_priority WHERE session=? AND scope=?").run(sessionId, sample.scope);
+      }
     }
     db.exec("COMMIT");
   } finally {

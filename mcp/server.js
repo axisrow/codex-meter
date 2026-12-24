@@ -15,7 +15,7 @@ import { open, query, unavailable } from "./store.js";
 const tools = {
   get_usage: "Read the latest Codex quota windows, remaining percentages and scheduled UTC reset times. Check observedAt for the sample time.",
   get_usage_history: "Observed changes in weekly quota per UTC day and window over 45 days. Optional Chrome daily and per-model totals have their own snapshot time.",
-  get_budget: "Read the shared daily budget and pace. Only a confirmed limit pauses work. For unknown, warn and continue. A null forecast is inconclusive. Takes no arguments.",
+  get_budget: "Read the weekly balance, target and session pace limit. Daily estimates are informational. Respect canProceed for confirmed limits. For unknown, warn and continue. Takes no arguments.",
 };
 
 const dir = join(homedir(), ".codex-meter", "service");

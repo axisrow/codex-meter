@@ -1,7 +1,7 @@
 import { lstatSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { text } from "node:stream/consumers";
-import { open, query, setPriority, unavailable } from "./store.js";
+import { open, query, setQuotaControl, unavailable } from "./store.js";
 
 // Consume the standalone command locally without starting a model turn.
 const reply = reason => ({ decision: "block", reason });
@@ -12,17 +12,22 @@ export function handleHook(mode, input) {
 
   const command = mode === "prompt" && input?.hook_event_name === "UserPromptSubmit" &&
     !input.agent_id && typeof input.prompt === "string" &&
-    /^(?:квота\s+(вкл|выкл|статус)|quota\s+(on|off|status))$/u.exec(input.prompt.trim().toLowerCase());
-  const action = command && (command[1] ?? command[2]);
-  const translate = (ru, en) => command[2] ? en : ru;
+    /^(квота|quota)\s+(\S+)$/u.exec(input.prompt.trim().toLowerCase());
+  const translate = (ru, en) => command?.[1] === "quota" ? en : ru;
+  const arg = command?.[2];
+  let action;
+  if (arg === translate("вкл", "on")) action = "on";
+  else if (arg === translate("выкл", "off")) action = "off";
+  else if (arg === translate("статус", "status")) action = "status";
+  else if (/^[+−-]?\d+(?:[.,]\d+)?%?$/.test(arg)) action = /^\d+$/.test(arg) ? Number(arg) : NaN;
 
-  if (command && !session) return reply(translate("Не удалось определить сессию.", "Could not identify the session."));
-  if (command && action !== "статус" && action !== "status") {
-    // The stored priority flag is the exception to daily quota enforcement.
-    const allowOverrun = action === "выкл" || action === "off";
+  if (action !== undefined && !session) return reply(translate("Не удалось определить сессию.", "Could not identify the session."));
+  if (action !== undefined && action !== "status") {
     try {
-      setPriority(session, allowOverrun);
+      setQuotaControl(session, action);
     } catch (error) {
+      if (error instanceof RangeError) return reply(translate(
+        "Укажите целое число от 1 до 100. Например, «квота 20».", "Enter a whole number from 1 to 100, for example “quota 20”."));
       if (error.message === "Fresh account unavailable") {
         return reply(translate("Контроль не изменён. Нет свежих данных аккаунта. Пока Meter недоступен, работа продолжается.",
           "Control unchanged. No fresh account data. Work continues while Meter is unavailable."));
@@ -30,16 +35,19 @@ export function handleHook(mode, input) {
       return reply(translate("Контроль не изменён. Проверьте локальное хранилище.",
         "Control unchanged. Check local storage."));
     }
-    return reply(allowOverrun
-      ? translate("Контроль дневной квоты выключен для этой сессии.", "Daily quota control is off for this session.")
-      : translate("Контроль дневной квоты включён для этой сессии.", "Daily quota control is on for this session."));
+    if (typeof action === "number") return reply(translate(
+      `Контроль темпа включён для этой сессии. Пауза при отклонении от графика на −${action} п. п.`,
+      `Pace control is on for this session. Work pauses at −${action} pp against the weekly target.`));
+    return reply(action === "off"
+      ? translate("Контроль темпа выключен для этой сессии.", "Pace control is off for this session.")
+      : translate("Контроль темпа включён для этой сессии.", "Pace control is on for this session."));
   }
 
   let db;
   let budget;
   try {
     db = open({ readOnly: true });
-    budget = query(db, command ? "status" : "get_budget", session);
+    budget = query(db, action === "status" ? "status" : "get_budget", session);
   } catch (error) {
     budget = unavailable(error.errcode === 14 ? "not_started" : "storage");
     if (budget.reason === "not_started") budget.priority = false;
@@ -47,15 +55,24 @@ export function handleHook(mode, input) {
     db?.close();
   }
 
-  if (command) {
+  if (action === "status") {
     const locale = translate("ru-RU", "en-US");
     const format = new Intl.NumberFormat(locale, { maximumFractionDigits: 3 });
     const points = value => format.format(value) + translate(" п. п.", " pp");
     const control = budget.priority == null ? translate("неизвестно", "unknown") : budget.priority ? translate("ВЫКЛ", "OFF") : translate("ВКЛ", "ON");
-    const lines = [translate("Контроль дневной квоты", "Daily quota control") + " — " + control];
+    const lines = [translate("Контроль темпа", "Pace control") + " — " + control];
     if (budget.weeklyRemainingPercent != null) {
       lines.push(
         translate("Остаток на неделю", "Weekly remaining") + " — " + format.format(budget.weeklyRemainingPercent) + "%",
+        translate("По графику", "Weekly target") + " — " + format.format(budget.weeklyTargetPercent) + "%",
+        translate("Отклонение ", "Difference ") + points(budget.paceDeltaPoints),
+        translate("Допуск", "Tolerance") + " — " + points(budget.paceLimitPoints),
+      );
+      if (!budget.priority && budget.state !== "unknown") {
+        const threshold = format.format(budget.pauseAtPercent) + "%";
+        lines.push(translate(`Пауза при остатке ${threshold} или меньше`, `Pause at ${threshold} remaining or less`));
+      }
+      lines.push(
         translate("Дневной бюджет", "Daily budget") + " — " + points(budget.allowancePoints),
         translate("Потрачено", "Spent") + " — " + points(budget.spentPoints),
         translate("Остаток бюджета", "Budget remaining") + " — " + points(budget.remainingPoints),
@@ -94,10 +111,10 @@ export function handleHook(mode, input) {
     } else {
       let state = translate("Работа разрешена", "Work allowed");
       if (budget.reason === "account_limit") state = translate("Пауза по лимиту аккаунта", "Paused by account limit");
-      else if (!budget.canProceed) state = budget.reason === "daily_budget"
-        ? translate("Пауза по дневному бюджету", "Paused by daily budget")
+      else if (!budget.canProceed) state = budget.reason === "pace_limit"
+        ? translate("Пауза по недельному темпу", "Paused by weekly pace")
         : translate("Доступность квоты не подтверждена", "Quota availability unconfirmed");
-      else if (budget.overBudget) state = translate("Бюджет исчерпан, перерасход разрешён", "Budget spent, overrun allowed");
+      else if (budget.overBudget) state = translate("Допуск исчерпан, перерасход разрешён", "Pace limit reached, overrun allowed");
       else if (budget.state === "caution") state = translate("Расход опережает план", "Ahead of pace");
       lines.push(translate("Статус", "Status") + " — " + state);
     }
@@ -105,14 +122,15 @@ export function handleHook(mode, input) {
       const until = new Date(budget.budgetUntil).toLocaleString(locale, { dateStyle: "medium", timeStyle: "medium" });
       lines.push(translate("Следующий период", "Next budget period") + " — " + until);
     }
-    if (budget.reason === "daily_budget" && budget.priority === false) {
-      lines.push(translate("Для продолжения — квота выкл", "To continue — quota off"));
+    if (budget.reason === "pace_limit" && budget.priority === false) {
+      lines.push(translate("Изменить допуск — «квота N», где N от 1 до 100. Отключить — «квота выкл».",
+        "Use “quota N” with a number from 1 to 100 to adjust the limit, or “quota off” to disable it."));
     }
     return reply(lines.join("\n"));
   }
 
   const summary = "Codex quota: " + JSON.stringify(budget);
-  const warning = "Warn that Meter is unavailable. Continue without a daily budget check.";
+  const warning = "Warn that Meter is unavailable. Continue without a pace check.";
   if (mode === "agent") {
     if (budget.state === "unknown") {
       return { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: summary + ". " + warning } };
@@ -125,14 +143,14 @@ export function handleHook(mode, input) {
     }
     return;
   }
-  let advice = "Stay within the shared allowance.";
+  let advice = "Respect the weekly pace limit. Daily figures are estimates only.";
   if (budget.state === "unknown") advice = warning;
   else if (!budget.canProceed) {
     advice = "Pause expensive work and delegation. Brief answers and quota checks are OK. Tell the user why.";
   } else if (budget.priority) {
     advice = budget.overBudget
-      ? "Warn the user about the daily overrun. Daily quota control is off for this session. Usage still counts."
-      : "Daily quota control is off for this session. Usage still counts.";
+      ? "Warn the user about the pace overrun. Pace control is off for this session. Usage still counts."
+      : "Pace control is off for this session. Usage still counts.";
   } else if (budget.state === "caution") {
     advice = "Pace exceeds the sustainable rate. Prioritize essential work, limit context and parallelism.";
   }

@@ -261,9 +261,9 @@ test("MCP advertises only reads and shares the same budget with concurrent hooks
   if (daily[0].date === first.observedAt.slice(0, 10)) assert.equal(daily[0].observedSpentPoints, 12);
   await update(client, env, { ...depleted, RESET: String(Number(env.RESET) + 3) });
   assert.equal((await hook(env, "agent")).permissionDecision, "deny");
-  await update(client, env, { ...depleted, ACCOUNT: "other" });
+  await update(client, env, { ACCOUNT: "other" });
   assert.equal(await hook(env, "agent"), "");
-  await update(client, env, { ...depleted, RESET: String(Number(env.RESET) + 86400) });
+  await update(client, env, { USED: "0", RESET: String(Number(env.RESET) + 86400) });
   assert.equal(await hook(env, "agent"), "");
   const calls = readFileSync(join(env.HOME, "calls"), "utf8").trim().split("\n");
   assert.equal(calls.filter(method => method === "initialize").length, 1);
@@ -380,17 +380,17 @@ test("quota commands are standalone, local and scoped to the sending session", a
   assert.equal(await priority("A"), false);
   const initial = await send("квота статус");
   assert.equal(initial.decision, "block");
-  assert.match(initial.reason, /Контроль дневной квоты — ВКЛ/);
+  assert.match(initial.reason, /Контроль темпа — ВКЛ/);
   assert.match(initial.reason, /Остаток на неделю — 40%/);
   assert.match(initial.reason, /Дневной бюджет — 10 п. п./);
   assert.match(initial.reason, /Потрачено — 0 п. п./);
   assert.match(initial.reason, /Остаток бюджета — 10 п. п./);
   assert.match(initial.reason, /Следующий период — /);
   assert.equal(statusLine(initial), "Статус — Работа разрешена");
-  assert.deepEqual(await send("  QUOTA  OFF "), { decision: "block", reason: "Daily quota control is off for this session." });
+  assert.deepEqual(await send("  QUOTA  OFF "), { decision: "block", reason: "Pace control is off for this session." });
   const status = await send("quota status");
   assert.equal(status.decision, "block");
-  assert.match(status.reason, /Daily quota control — OFF/);
+  assert.match(status.reason, /Pace control — OFF/);
   assert.match(status.reason, /Weekly remaining — 40%/);
   assert.match(status.reason, /Daily budget — 10 pp/);
   assert.match(status.reason, /Spent — 0 pp/);
@@ -405,7 +405,7 @@ test("quota commands are standalone, local and scoped to the sending session", a
   await send("quota on", { agent_id: "subagent" });
   assert.equal(await priority("A"), true);
   assert.equal(await priority("B"), false);
-  assert.match((await send("продолжай")).additionalContext, /Daily quota control is off for this session\. Usage still counts\./);
+  assert.match((await send("продолжай")).additionalContext, /Pace control is off for this session\. Usage still counts\./);
   await send("квота вкл");
   assert.equal(await priority("A"), false);
   await send("квота выкл");
@@ -428,7 +428,7 @@ test("quota commands are standalone, local and scoped to the sending session", a
   assert.deepEqual(stored(), rows);
   assert.equal(await priority("A"), true);
   assert.equal(await priority("B"), false);
-  assert.deepEqual(await send("quota on"), { decision: "block", reason: "Daily quota control is on for this session." });
+  assert.deepEqual(await send("quota on"), { decision: "block", reason: "Pace control is on for this session." });
   assert.equal(await priority("A"), false);
   assert.deepEqual(await send("квота выкл", { session_id: "" }), { decision: "block", reason: "Не удалось определить сессию." });
   assert.deepEqual(stored(), []);
@@ -442,19 +442,69 @@ test("quota commands are standalone, local and scoped to the sending session", a
   // Every status state is named in the language of its command.
   for (const [change, ru, en] of [
     [{ ALLOWED: "" }, "Работа без контроля бюджета", "Working without budget checks"],
-    [{ USED: "65" }, "Расход опережает план", "Ahead of pace"],
+    [{ USED: "62" }, "Расход опережает план", "Ahead of pace"],
     [{ USED: "100" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
     [{ ALLOWED: "false" }, "Пауза по лимиту аккаунта", "Paused by account limit"],
-    [{ USED: "75" }, "Пауза по дневному бюджету", "Paused by daily budget"],
+    [{ USED: "75" }, "Пауза по недельному темпу", "Paused by weekly pace"],
   ]) {
     await update(client, env, change);
     assert.equal(statusLine(await send("квота статус")), "Статус — " + ru);
     assert.equal(statusLine(await send("quota status")), "Status — " + en);
   }
   await send("квота выкл");
-  assert.equal(statusLine(await send("квота статус")), "Статус — Бюджет исчерпан, перерасход разрешён");
-  assert.equal(statusLine(await send("quota status")), "Status — Budget spent, overrun allowed");
-  assert.match((await send("продолжай")).additionalContext, /Warn the user about the daily overrun\. Daily quota control is off for this session\. Usage still counts\./);
+  assert.equal(statusLine(await send("квота статус")), "Статус — Допуск исчерпан, перерасход разрешён");
+  assert.equal(statusLine(await send("quota status")), "Status — Pace limit reached, overrun allowed");
+  assert.match((await send("продолжай")).additionalContext, /Warn the user about the pace overrun\. Pace control is off for this session\. Usage still counts\./);
+});
+
+test("numeric quota commands set a session and account specific weekly margin", async t => {
+  const env = fixture(t);
+  let client = await connect(t, env);
+  const check = async (sessionId, args) =>
+    (await client.callTool({ name: "get_budget", _meta: { sessionId }, arguments: args })).structuredContent;
+  const send = (prompt, extra) => hook(env, "prompt", {
+    session_id: "A", hook_event_name: "UserPromptSubmit", prompt, ...extra,
+  });
+  const initial = await check("A");
+  assert.equal(initial.paceLimitPoints, 20);
+  assert.equal(initial.canProceed, true);
+  assert.match((await send("квота 1")).reason, /−1 п\. п\./);
+  assert.equal((await check("A", { paceLimitPoints: 100 })).canProceed, false);
+  assert.equal((await hook(env, "agent", { session_id: "A" })).permissionDecision, "deny");
+  assert.equal((await check("B")).paceLimitPoints, 20);
+  assert.equal(await hook(env, "agent", { session_id: "B" }), "");
+  const ru = (await send("квота статус")).reason;
+  assert.match(ru, /По графику — /);
+  assert.match(ru, /Отклонение -/);
+  assert.match(ru, /Допуск — 1 п. п./);
+  assert.match(ru, /Пауза при остатке /);
+  assert.match(ru, /квота N/);
+  for (const invalid of ["квота 0", "квота 101", "quota -1", "quota 1.5", "квота 2,5"]) {
+    assert.match((await send(invalid)).reason, /1.*100/);
+  }
+  await send("explain quota 100");
+  await send("quota 100", { agent_id: "subagent" });
+  await send("quota 100", { session_id: "" });
+  assert.equal((await check("A")).paceLimitPoints, 1);
+  await send("quota off");
+  assert.equal((await check("A")).canProceed, true);
+  await send("quota on");
+  assert.equal((await check("A")).canProceed, false);
+  await send("quota off");
+  assert.match((await send("  QUOTA  100  ")).reason, /−100 pp/);
+  const active = await check("A");
+  assert.equal(active.priority, false);
+  assert.equal(active.canProceed, true);
+  assert.equal(active.pauseAtPercent, 0);
+  assert.match((await send("quota status")).reason, /Tolerance — 100 pp/);
+  await client.close();
+  client = await connect(t, env);
+  assert.equal((await check("A")).paceLimitPoints, 100);
+  await update(client, env, { ACCOUNT: "other" });
+  assert.equal((await check("A")).paceLimitPoints, 20);
+  await update(client, env, { USED: "100" });
+  assert.equal((await check("A")).reason, "account_limit");
+  assert.equal((await check("A")).canProceed, false);
 });
 
 test("priority is an explicit per-session switch that survives ordinary turns", async t => {
@@ -470,22 +520,22 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   const check = async (params, args) =>
     (await client.callTool({ name: "get_budget", arguments: args, ...params })).structuredContent;
   await check(meta("A"));
-  assert.deepEqual(await hook(env, "prompt", request), { decision: "block", reason: "Контроль дневной квоты выключен для этой сессии." });
+  assert.deepEqual(await hook(env, "prompt", request), { decision: "block", reason: "Контроль темпа выключен для этой сессии." });
   await update(client, env, spent);
   const active = await check(meta("A"));
   assert.equal(active.priority, true);
   assert.equal(active.canProceed, true);
   assert.equal(active.overBudget, true);
-  assert.equal(active.reason, "daily_budget");
+  assert.equal(active.reason, "pace_limit");
   assert.equal(active.remainingPoints, 0);
   const status = (session, prompt = "квота статус") => hook(env, "prompt", { ...request, ...session, prompt });
-  assert.match((await status(a)).reason, /Бюджет исчерпан, перерасход разрешён/);
-  assert.match((await status(b)).reason, /Пауза по дневному бюджету/);
+  assert.match((await status(a)).reason, /Допуск исчерпан, перерасход разрешён/);
+  assert.match((await status(b)).reason, /Пауза по недельному темпу/);
   // The collector takes the first observation, shared by every session.
   const shared = await check(meta());
   assert.equal(shared.spentPoints, 15);
   assert.equal(shared.state, "paused");
-  // The tool cannot decide the daily budget for a session the client did not name. The hook decides.
+  // The tool cannot decide the pace exception for a session the client did not name. The hook decides.
   assert.equal(shared.canProceed, null);
   assert.equal(shared.priority, null);
   // Only sessionId selects the session. Arguments and threadId cannot.
@@ -498,7 +548,7 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   await hook(spent, "prompt", { ...request, ...b, agent_id: "subagent" });
   assert.equal((await check(meta("B"))).priority, false);
   const next = await hook(spent, "prompt", { ...request, turn_id: "two", prompt: "продолжай" });
-  assert.match(next.additionalContext, /daily overrun/);
+  assert.match(next.additionalContext, /pace overrun/);
   assert.equal(await hook(spent, "agent", a), "");
   assert.equal((await hook(spent, "agent", b)).permissionDecision, "deny");
   // Session priority never overrides a confirmed account block.
@@ -523,7 +573,7 @@ test("priority is an explicit per-session switch that survives ordinary turns", 
   assert.match((await hook(env, "agent", a)).additionalContext, /Continue/);
   assert.match((await status(a)).reason, /Неполные данные Codex/);
   const off = await hook({ ...spent, RESET: "1" }, "prompt", { ...request, prompt: "КВОТА ВКЛ" });
-  assert.equal(off.reason, "Контроль дневной квоты включён для этой сессии.");
+  assert.equal(off.reason, "Контроль темпа включён для этой сессии.");
   assert.match((await hook(env, "prompt", { ...request, prompt: "quota status" })).reason, /control — ON/);
   assert.match((await hook(env, "prompt", { ...request, prompt: "quota off" })).reason, /Control unchanged/);
   await client.close();
@@ -645,35 +695,35 @@ test("status names every warning in the language of the command", t => {
   ]) {
     state(reason);
     assert.deepEqual(send("квота статус"), { decision: "block",
-      reason: "Контроль дневной квоты — ВКЛ\n⚠ " + ru + "\nСтатус — Работа без контроля бюджета" }, reason);
+      reason: "Контроль темпа — ВКЛ\n⚠ " + ru + "\nСтатус — Работа без контроля бюджета" }, reason);
     assert.deepEqual(send("quota status"), { decision: "block",
-      reason: "Daily quota control — ON\n⚠ " + en + "\nStatus — Working without budget checks" }, reason);
+      reason: "Pace control — ON\n⚠ " + en + "\nStatus — Working without budget checks" }, reason);
     // Only a fresh reading of its account can release control. Enforcing it again works offline.
     assert.deepEqual(send("квота выкл"), { decision: "block",
       reason: "Контроль не изменён. Нет свежих данных аккаунта. Пока Meter недоступен, работа продолжается." }, reason);
     assert.deepEqual(send("quota off"), { decision: "block",
       reason: "Control unchanged. No fresh account data. Work continues while Meter is unavailable." }, reason);
     assert.deepEqual(send("квота вкл"), { decision: "block",
-      reason: "Контроль дневной квоты включён для этой сессии." }, reason);
+      reason: "Контроль темпа включён для этой сессии." }, reason);
     assert.deepEqual(send("quota on"), { decision: "block",
-      reason: "Daily quota control is on for this session." }, reason);
+      reason: "Pace control is on for this session." }, reason);
   }
   // A stored preference cannot be confirmed without a reading of its account.
   state("sign_in");
   write("INSERT INTO session_priority VALUES ('A', 'scope')");
   assert.equal(send("квота статус").reason,
-    "Контроль дневной квоты — неизвестно\n⚠ Войдите в Codex.\nСтатус — Работа без контроля бюджета");
+    "Контроль темпа — неизвестно\n⚠ Войдите в Codex.\nСтатус — Работа без контроля бюджета");
   assert.equal(send("quota status").reason,
-    "Daily quota control — unknown\n⚠ Sign in to Codex.\nStatus — Working without budget checks");
+    "Pace control — unknown\n⚠ Sign in to Codex.\nStatus — Working without budget checks");
 });
 
 test("a broken store fails with an exact reply for status and the control commands", t => {
   const { file, send } = store(t);
   writeFileSync(file, "not a database. ".repeat(512));
   assert.deepEqual(send("квота статус"), { decision: "block",
-    reason: "Контроль дневной квоты — неизвестно\n⚠ Хранилище недоступно.\nСтатус — Работа без контроля бюджета" });
+    reason: "Контроль темпа — неизвестно\n⚠ Хранилище недоступно.\nСтатус — Работа без контроля бюджета" });
   assert.deepEqual(send("quota status"), { decision: "block",
-    reason: "Daily quota control — unknown\n⚠ Local storage unavailable.\nStatus — Working without budget checks" });
+    reason: "Pace control — unknown\n⚠ Local storage unavailable.\nStatus — Working without budget checks" });
   for (const [prompt, reason] of [
     ["квота вкл", "Контроль не изменён. Проверьте локальное хранилище."],
     ["квота выкл", "Контроль не изменён. Проверьте локальное хранилище."],
@@ -699,9 +749,9 @@ test("status gives the age of the previous reading in seconds or minutes", t => 
   const [seconds, secondsEn] = show("account_timeout", reading(30));
   assert.match(seconds.at(-3), /^Последние данные получены 3\d с назад\.$/);
   assert.match(secondsEn.at(-3), /^Last reading 3\ds ago\.$/);
-  tail(seconds, "Контроль дневной квоты — ВЫКЛ", seconds.at(-3), "⚠ Codex не ответил при проверке аккаунта.",
+  tail(seconds, "Контроль темпа — ВЫКЛ", seconds.at(-3), "⚠ Codex не ответил при проверке аккаунта.",
     "Статус — Работа без контроля бюджета");
-  tail(secondsEn, "Daily quota control — OFF", secondsEn.at(-3), "⚠ Codex account check timed out.",
+  tail(secondsEn, "Pace control — OFF", secondsEn.at(-3), "⚠ Codex account check timed out.",
     "Status — Working without budget checks");
   // A minute is the first age that is no longer given in seconds.
   const [minute, minuteEn] = show("account_timeout", reading(60));
@@ -709,9 +759,9 @@ test("status gives the age of the previous reading in seconds or minutes", t => 
   assert.equal(minuteEn.at(-3), "Last reading 1m ago.");
   // A reading older than 90 seconds expires while the collector still reports it ready.
   const [expired, expiredEn] = show("ready", reading(3600));
-  tail(expired, "Контроль дневной квоты — ВЫКЛ", "Последние данные получены 60 мин назад.", "⚠ Данные устарели.",
+  tail(expired, "Контроль темпа — ВЫКЛ", "Последние данные получены 60 мин назад.", "⚠ Данные устарели.",
     "Статус — Работа без контроля бюджета");
-  tail(expiredEn, "Daily quota control — OFF", "Last reading 60m ago.", "⚠ Reading expired.",
+  tail(expiredEn, "Pace control — OFF", "Last reading 60m ago.", "⚠ Reading expired.",
     "Status — Working without budget checks");
 });
 
@@ -742,7 +792,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     if (mode === "quota_failed") return console.log(JSON.stringify({ id, error: { code: -32000, message: "private detail" } }));
     if (mode === "quota_timeout") return;
     result = { accountId: "workspace", ordinaryUsageAllowed: true, rateLimits: { primary: {
-      usedPercent: 60, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 4 * 86400 } } };
+      usedPercent: 60, windowDurationMins: 10080, resetsAt: ${Math.floor(Date.now() / 1000) + 4 * 86400} } } };
     // The child dies once the collector is idle again.
     if (mode === "exit") return process.stdout.write(JSON.stringify({ id, result }) + "\\n",
       () => setTimeout(() => process.exit(1), 50));
@@ -894,7 +944,7 @@ test("a hook socket the service cannot use leaves HTTP and the standalone hook w
   daemon.stderr.on("data", chunk => { stderr += chunk; });
   assert.equal((await (await connectClient()).callTool({ name: "get_usage" })).isError, undefined);
   const reply = await hook(env, "prompt", { session_id: "A", hook_event_name: "UserPromptSubmit", prompt: "quota status" });
-  assert.match(reply.reason, /^Daily quota control — ON/);
+  assert.match(reply.reason, /^Pace control — ON/);
   assert.equal(readFileSync(socket, "utf8"), "not a socket");
   const deadline = Date.now() + 5000;
   while (!stderr.includes("Local hook unavailable. Using standalone hook.")) {
@@ -1039,13 +1089,13 @@ test("a hook that is not a command states the decision and the advice exactly", 
     write("UPDATE quota_state SET status=?, snapshot=?, retry_at=NULL", status, JSON.stringify(samples.at(-1)));
   };
   const pause = "Pause expensive work and delegation. Brief answers and quota checks are OK. Tell the user why.";
-  const warning = "Warn that Meter is unavailable. Continue without a daily budget check.";
+  const warning = "Warn that Meter is unavailable. Continue without a pace check.";
   const deny = "Pause delegation. Check get_budget before resuming.";
   for (const [state, observations, status, advice, agent] of [
-    ["normal", [[0, 40]], "ready", "Stay within the shared allowance.", "none"],
+    ["normal", [[0, 40]], "ready", "Respect the weekly pace limit. Daily figures are estimates only.", "none"],
     ["ahead of pace", [[3600, 40], [0, 39]], "ready",
       "Pace exceeds the sustainable rate. Prioritize essential work, limit context and parallelism.", "none"],
-    ["daily budget", [[3600, 40], [0, 5]], "ready", pause, "deny"],
+    ["weekly pace limit", [[3600, 40], [0, 5]], "ready", pause, "deny"],
     ["account limit", [[0, 40, false]], "ready", pause, "deny"],
     ["unknown", [[0.5, 40]], "account_timeout", warning, "warning"],
   ]) {
@@ -1101,13 +1151,13 @@ test("the retry line appears only while the retry is still ahead", t => {
   // The attempt is running or late: no time can be promised for it.
   state(Date.now());
   assert.deepEqual(lines("квота статус"),
-    ["Контроль дневной квоты — ВКЛ", "⚠ Codex не ответил при проверке аккаунта.", "Статус — Работа без контроля бюджета"]);
+    ["Контроль темпа — ВКЛ", "⚠ Codex не ответил при проверке аккаунта.", "Статус — Работа без контроля бюджета"]);
   assert.deepEqual(lines("quota status"),
-    ["Daily quota control — ON", "⚠ Codex account check timed out.", "Status — Working without budget checks"]);
+    ["Pace control — ON", "⚠ Codex account check timed out.", "Status — Working without budget checks"]);
   state(Date.now() + 5_000);
-  assert.deepEqual(lines("квота статус"), ["Контроль дневной квоты — ВКЛ", "⚠ Codex не ответил при проверке аккаунта.",
+  assert.deepEqual(lines("квота статус"), ["Контроль темпа — ВКЛ", "⚠ Codex не ответил при проверке аккаунта.",
     "Повторное подключение через 5 с.", "Статус — Работа без контроля бюджета"]);
-  assert.deepEqual(lines("quota status"), ["Daily quota control — ON", "⚠ Codex account check timed out.",
+  assert.deepEqual(lines("quota status"), ["Pace control — ON", "⚠ Codex account check timed out.",
     "Retry in 5s.", "Status — Working without budget checks"]);
 });
 

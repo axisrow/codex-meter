@@ -22,7 +22,7 @@ function fixture(t) {
 }
 
 // The same shape the collector receives from the Codex client.
-const sample = (now, seconds = 604800) => normalizeUsage("user", {
+const sample = (now, seconds = 4 * 86400) => normalizeUsage("user", {
   accountId: "workspace", ordinaryUsageAllowed: true,
   rateLimits: { primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: Math.floor((now + seconds * 1000) / 1000) } },
 }, now);
@@ -36,7 +36,7 @@ test("retry delays follow failure completion, keep the last reading and reset af
     async read() {
       requests++;
       if (offline) throw new ReadError("account_timeout");
-      return sample(Date.now(), 604800 - (Date.now() - initial) / 1000);
+      return sample(Date.now(), 4 * 86400 - (Date.now() - initial) / 1000);
     },
     close() {},
   }));

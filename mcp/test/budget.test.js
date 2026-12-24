@@ -30,8 +30,37 @@ test("single weekly window, fixed daily allowance and no fabricated forecast", (
   assert.equal(later.remainingPoints, 1);
   assert.equal(later.pacePointsPerDay, 18);
   assert.equal(Date.parse(later.projectedExhaustion), start + 12 * hour + 31 / 18 * day);
-  assert.equal(read([[0, 40], [13, 30]]).state, "paused");
-  assert.equal(read([[0, 40], [13, 30], [14, 31]]).state, "paused");
+  const spent = read([[0, 40], [13, 30]]);
+  assert.equal(spent.remainingPoints, 0);
+  assert.equal(spent.state, "caution");
+  assert.equal(spent.overBudget, false);
+});
+
+test("weekly pace uses the reset time, not the first observation or a daily allowance", () => {
+  const at = until - 0.6 * 7 * day;
+  const check = (remaining, limit, now = at) => budget({
+    observedAt: new Date(now).toISOString(), allowed: true,
+    windows: [{ minutes: 10080, resetsAt: new Date(until).toISOString(), remainingPercent: remaining }],
+  }, [{ at: now, remaining, until }], limit);
+  const above = check(41);
+  assert.equal(above.weeklyTargetPercent, 60);
+  assert.equal(above.paceLimitPoints, 20);
+  assert.equal(above.paceDeltaPoints, -19);
+  assert.equal(above.pauseAtPercent, 40);
+  assert.equal(above.overBudget, false);
+  assert.equal(check(40).reason, "pace_limit");
+  assert.equal(check(39).state, "paused");
+  assert.equal(check(40.001).overBudget, false);
+  assert.equal(check(60, 1).overBudget, false);
+  assert.equal(check(59, 1).overBudget, true);
+  assert.equal(check(1, 100).pauseAtPercent, 0);
+  assert.equal(check(1, 100).overBudget, false);
+  assert.equal(check(0, 100).reason, "account_limit");
+  assert.equal(check(0.5, 1, until - 60_000).overBudget, false);
+  assert.equal(check(40, 20, at + 1).overBudget, false);
+  // As time passes the weekly target catches up without waiting for a daily reset.
+  assert.equal(check(40, 20, at + hour).overBudget, false);
+  assert.equal(check(41, 20, at + 2 * day).paceDeltaPoints, 9.571);
 });
 
 test("unused allowance carries forward at the exact 24h boundary, including the final partial day", () => {
@@ -59,9 +88,9 @@ test("an unverified permission never resumes work; a local block still pauses", 
   assert.equal(unverified.state, "unknown");
   assert.equal(unverified.reason, "permission_unverified");
   assert.equal(read([[0, 40], [12, 31]], {}, null).state, "unknown");
-  const spent = read([[0, 40], [13, 30]], {}, null);
+  const spent = read([[0, 40], [13, 28]], {}, null);
   assert.equal(spent.state, "paused");
-  assert.equal(spent.reason, "daily_budget");
+  assert.equal(spent.reason, "pace_limit");
   assert.equal(read([[0, 40]], {}, false).state, "paused");
   assert.equal(read([[0, 40]], {}, true).state, "normal");
 });
