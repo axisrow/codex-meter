@@ -39,34 +39,39 @@ On failure, the budget reports `state: "unknown"`, `canProceed: null`, a sanitiz
 | --- | --- |
 | `get_usage` | Latest observed Codex windows, remaining percentages, observation and reset times in UTC |
 | `get_usage_history` | Weekly balance and observed spend per UTC day and quota window for up to 45 days, plus the latest matching Chrome report if available |
-| `get_budget` | Shared daily allowance, consumption and remainder in percentage points, recent pace and estimated early exhaustion |
+| `get_budget` | Weekly balance, target, deviation and session limit, plus daily estimates and projected exhaustion |
 
-The first reading anchors 24-hour periods. At the first check in each period, allocate the remaining weekly percentage in proportion to the time left in this period versus the time left in the week. With 40% left and four days to go, the allowance is 10 percentage points. At 32% remaining the same day, 2 points remain. The next period uses the actual remaining balance, including any unspent quota. All sessions on this machine using the same account and OS user share that measurement history. A reading processed after a newer one keeps the lowest balance either observed, so it cannot reopen a spent allowance, and it never authorizes work over a newer observation of an exhausted account or unverified permission.
+The weekly target is the percentage of the seven-day window left until the reported reset. If 60% of the week remains, the target balance is 60%. With the default tolerance of 20 percentage points, a balance of 41% permits work. At 40% or below, Meter pauses. The threshold falls as time passes. A fresh reading above it clears the pause.
+
+`weeklyTargetPercent` is the target at the observation time. `paceDeltaPoints` is the actual balance minus the target. `paceLimitPoints` is the positive tolerance. `pauseAtPercent` is the target minus that tolerance, with a minimum of zero. `overBudget` indicates that the weekly pace threshold has been reached. The local pause reason is `pace_limit`.
+
+The first reading anchors 24-hour periods for reporting. With 40% left and four days to go, the estimated daily allowance is 10 percentage points. Spending it does not trigger a pause. All sessions on this machine using the same account and OS user share measurements. The latest weekly reading determines pace even if readings arrive out of order.
 
 Daily spend covers the interval between the first and last observation that day. A single observation or an increase in the remaining balance yields a null value. The forecast uses readings from the same weekly window over the last 24 hours, with at least one hour between readings. A missing pace means there is insufficient data. A missing exhaustion time with a known pace means the forecast does not predict early exhaustion. Reported percentages may be delayed or rounded. The scheduled reset is only a time boundary. Only a fresh reading can establish a new window.
 
-- `normal` keeps work within the measured allowance.
+- `normal` means the weekly balance is within tolerance.
 - `caution` asks the agent to prioritize and cut optional parallel work.
-- `paused` applies when the daily allowance is spent, a real quota window is exhausted or Codex reports a block.
+- `paused` applies when the weekly balance reaches the local threshold, a real quota window is exhausted or Codex reports a block.
 - `unknown` applies when fresh weekly data cannot be verified or Codex has not confirmed usage permission. Warn and continue without a budget check. This is not a confirmed account block.
 
 `UserPromptSubmit` adds guidance without blocking questions. `PreToolUse` denies new agent launches and follow-ups when `canProceed` is false. Active work can still consume quota. Hooks cannot interrupt every model request, reserve spending for concurrent agents or enforce a service-wide cap. They require a client with trusted hooks.
 
-## Daily quota control
+## Weekly pace control
 
-Send one standalone message in the chat you want to check or change. Commands are case-insensitive.
+Send one standalone message in the chat you want to check or change. Commands are case-insensitive. The tolerance is saved for the session and account. Larger values allow faster spending.
 
 | English | Русский | Effect |
 | --- | --- | --- |
-| `quota on` | `квота вкл` | Enforce the local daily budget (default). Works offline. |
-| `quota off` | `квота выкл` | Allow daily overrun for this account and session until re-enabled. Requires a fresh reading. |
-| `quota status` | `квота статус` | Show the current setting, weekly balance, daily budget, spend, remainder, decision and next budget period in local time. No changes. |
+| `quota 20` | `квота 20` | Set a tolerance of 20 percentage points and turn control on. Use any integer from 1 to 100. |
+| `quota on` | `квота вкл` | Restore the saved tolerance, or 20 by default. Works offline. |
+| `quota off` | `квота выкл` | Suspend the local pace check for this session without losing its setting. |
+| `quota status` | `квота статус` | Show the balance, target, deviation, tolerance, pause threshold and daily estimates. |
 
 The trusted prompt hook consumes commands locally. Codex may label the response “Blocked by hook” because the command does not start a model turn. These commands do not change Fast Mode, account limits or billing. Ordinary messages and quoted examples leave the setting unchanged. Resuming the same chat preserves its setting. The previous priority commands are retired.
 
-`priority: true` means daily quota control is **off**. A confirmed account limit still pauses work. Only a fresh account reading can bind a new exception to a session. If the account is unavailable, the switch stays unchanged and the outage itself does not block work.
+`priority: true` means pace control is **off**. A confirmed account limit still pauses work, including at a tolerance of 100. Setting a number or turning control off requires a fresh reading to identify the account. During an outage these commands leave settings unchanged and Meter only warns.
 
-Call `get_budget` without arguments. Only the Codex `sessionId` request metadata selects the session. MCP cannot change it. With no session ID, `priority` is null. For a confirmed spent budget with no session ID, follow the current prompt hook or respect the budget by default. For `unknown`, the hook warns without denying delegation. A `canProceed` value of null never means that Codex confirmed available usage.
+Call `get_budget` without arguments. Only the Codex `sessionId` request metadata selects the session. MCP cannot change settings. With no session ID, Meter reports the default tolerance and `priority` is null. Follow the prompt hook for the session's actual decision. For `unknown`, the hook warns without denying delegation.
 
 ## Optional Chrome history
 
@@ -78,7 +83,7 @@ The Chrome report contains daily token totals and separate model totals over the
 
 ## Data boundary
 
-The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores the latest reading and refresh status per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session priority toggles and the latest optional browser totals per hashed account and user pair. It uses write-ahead logging, so `usage.sqlite-wal` and `usage.sqlite-shm` sit beside it and hold the same data between checkpoints. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
+The only [Codex App Server](https://learn.chatgpt.com/docs/app-server) requests after initialization are `account/read` with proactive refresh disabled and `account/rateLimits/read`. No quota reset, purchase, or settings commands are exposed. A local SQLite database at `~/.codex-meter/usage.sqlite` stores the latest reading and refresh status per hashed profile, weekly percentage observations, the times of blocked or unverified observations, session pace settings and the latest optional browser totals per hashed account and user pair. It uses write-ahead logging, so `usage.sqlite-wal` and `usage.sqlite-shm` sit beside it and hold the same data between checkpoints. Disabling the bridge does not delete prior measurements. The server does not read conversation files. Prompts, credentials and raw account identifiers stay out of MCP results and the database.
 
 ## Verify locally
 
